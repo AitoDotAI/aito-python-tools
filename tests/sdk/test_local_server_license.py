@@ -29,7 +29,8 @@ class LicenceAndMemoryCase(LocalServerCase):
         self.addCleanup(p.stop)
         self.version = {'license': {'state': 'licensed', 'reason': 'valid until 2027-01-17', 'tier': 'trial',
                                     'limits': {'rowsPerTable': 0, 'rowsTotal': 0}}}
-        p = mock.patch.object(server, '_get_json', lambda url: self.version)
+        self.version_calls = []
+        p = mock.patch.object(server, '_get_json', lambda url, key=None: (self.version_calls.append((url, key)), self.version)[1])
         p.start()
         self.addCleanup(p.stop)
 
@@ -367,14 +368,14 @@ class TestMemoryWithinWhatDockerHas(LicenceAndMemoryCase):
 class TestTheLicenceCheckIsNotFooledByASlowServer(LicenceAndMemoryCase):
     def test_no_answer_is_retried_then_a_clear_failure(self):
         answers = iter([None, None, self.version])
-        with mock.patch.object(server, '_get_json', lambda url: next(answers)), \
+        with mock.patch.object(server, '_get_json', lambda url, key=None: next(answers)), \
                 mock.patch.object(server.time, 'sleep', lambda s: None):
             res = self.start(license_token=TOKEN)
         self.assertEqual(res['notes'], [])
 
     def test_a_server_that_never_answers_is_not_called_licence_unaware(self):
         clock = iter(range(0, 10_000, 5))
-        with mock.patch.object(server, '_get_json', lambda url: None), \
+        with mock.patch.object(server, '_get_json', lambda url, key=None: None), \
                 mock.patch.object(server.time, 'sleep', lambda s: None), \
                 mock.patch.object(server.time, 'monotonic', lambda: next(clock)):
             with self.assertRaises(server.LocalServerError) as ctx:
@@ -413,3 +414,21 @@ class TestAnUnacceptedLicenceIsNeverReportedUp(LicenceAndMemoryCase):
         self.assertEqual(rc, 1)
         self.assertNotIn('Aito is', out.getvalue())
         self.assertIn('not valid base64url', err.getvalue())
+
+
+class TestTheLicenceIsReadWhereTheEngineReportsIt(LicenceAndMemoryCase):
+    """the public /version carries no licence block; only GET /api/v2/_version with a key does
+    (aito-core LicenseInfo: "served only behind the read key"). Reading /version would make every
+    configured licence look like an engine that reports none, and the loud check could never fire."""
+
+    def test_start_and_status_ask_api_v2_version_with_the_stored_key(self):
+        res = self.start(license_token=TOKEN)
+        key = res['keys']['api_key']
+        self.assertTrue(self.version_calls)
+        self.assertEqual({(url.rsplit('9005', 1)[1], k) for url, k in self.version_calls},
+                         {('/api/v2/_version', key)})
+        self.version_calls.clear()
+        with redirect_stdout(io.StringIO()), mock.patch.object(server, '_get', lambda url, key=None, timeout=3.0: 200):
+            cli.main(['status'])
+        self.assertEqual({(url.rsplit('9005', 1)[1], k) for url, k in self.version_calls},
+                         {('/api/v2/_version', key)})

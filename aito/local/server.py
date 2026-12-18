@@ -11,8 +11,9 @@ The image contract it relies on (the free image, aito-core docker/free):
   ``GET /api/v2/schema`` proves the key.
 - HTTP on 9005, the Postgres wire on 5432, state on ``/io/state``.
 - ``JVM_XMX`` sets the heap (the image's default is 2g); an offline licence is read from
-  ``/run/secrets/aito-license`` at startup by the image's user, uid 1000, and ``/version``
-  reports the licence state as ``license.state`` and ``license.reason``.
+  ``/run/secrets/aito-license`` by the image's user, uid 1000, and ``GET /api/v2/_version``
+  (with a key; the public ``/version`` carries no licence) reports its state as
+  ``license.state`` and ``license.reason``.
 """
 
 import hashlib
@@ -614,18 +615,23 @@ def _save(cfg: ServerConfig, keys: Dict[str, str]) -> None:
         'memory': cfg.memory or '', 'license_file': cfg.license_file or ''})
 
 
-def _get_json(url: str) -> Optional[Dict]:
-    """the JSON body of an unauthenticated GET, or None when there is no answer"""
+def _get_json(url: str, key: Optional[str] = None) -> Optional[Dict]:
+    """the JSON body of a GET, or None when there is no answer"""
+    req = urllib.request.Request(url, headers={'x-api-key': key} if key else {})
     try:
-        with urllib.request.urlopen(url, timeout=3.0) as r:
+        with urllib.request.urlopen(req, timeout=3.0) as r:
             return json.loads(r.read().decode('utf-8'))
     except (urllib.error.URLError, OSError, ValueError):
         return None
 
 
-def license_state(cfg: ServerConfig) -> Optional[Dict]:
-    """the running server's `license` block from /version ({} when the engine reports none)"""
-    body = _get_json(f'{cfg.url}/version')
+def license_state(cfg: ServerConfig, key: Optional[str] = None) -> Optional[Dict]:
+    """the running server's `license` block ({} when the engine reports none; None: no answer)
+
+    From GET /api/v2/_version with a key: the public /version carries no licence block.
+    """
+    key = key or (profiles.load_profile(cfg.profile) or {}).get('api_key')
+    body = _get_json(f'{cfg.url}/api/v2/_version', key)
     return None if body is None else (body.get('license') or {})
 
 
