@@ -43,8 +43,9 @@ class TestTheLicenceIsStoredPrivately(LicenceAndMemoryCase):
         self.start(license_token=TOKEN)
         path = Path(profiles.load_profile('local')['license_file'])
         self.assertEqual(path.read_text().strip(), TOKEN)
-        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-        self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+        if os.name == 'posix':      # Windows keeps no owner/group/other mode bits (ACLs instead)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
 
     def test_the_token_itself_is_not_in_the_credentials_file(self):
         self.start(license_token=TOKEN)
@@ -271,7 +272,9 @@ class TestTheLicenceIsCopiedInNotMounted(LicenceAndMemoryCase):
         # the stored file is 0600 and owned by whoever ran `aito start` (uid 1001 on a CI runner,
         # 0 under sudo); the container gets its own 1000-owned copy either way
         lic = server.store_license('local', token=TOKEN)
-        with mock.patch.object(os, 'getuid', lambda: 1001), mock.patch.object(os, 'getgid', lambda: 1001):
+        # create=True: Windows has no os.getuid; the copy must not consult it on any platform
+        with mock.patch.object(os, 'getuid', lambda: 1001, create=True), \
+                mock.patch.object(os, 'getgid', lambda: 1001, create=True):
             calls = self.run_real(server.ServerConfig(license_file=lic))
         with tarfile.open(fileobj=__import__('io').BytesIO(calls[1]['input'])) as tar:
             self.assertEqual(tar.getmember('secrets/aito-license').uid, 1000)
