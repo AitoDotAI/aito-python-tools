@@ -105,6 +105,21 @@ prints the keys again (``--rotate`` replaces them), ``aito logs`` shows its log 
 ``[cli]`` extra. From Python, ``aito.Client()`` with no arguments uses ``AITO_URL`` and
 ``AITO_API_KEY`` if set, else the local server's profile.
 
+With a licence (a trial or production one), or a bigger data set than the default 2 GB heap
+holds, give them once; they are stored in the profile and every later ``aito start``,
+``aito upgrade`` and ``aito keys --rotate`` reuses them:
+
+  .. code-block:: console
+
+    $ aito start --license-file aito.license --memory 6g
+    $ aito status         # ... memory 6g, licence licensed (trial): valid until ...
+
+The licence is copied to an owner-only file next to the credentials and mounted read-only into
+the container at ``/run/secrets/aito-license``; it is never printed. ``--license-token -``
+reads a token from stdin instead, and ``--no-license`` drops it (the free caps again). A start
+whose licence the server does not accept fails with the server's reason rather than running
+on the free caps. Without a licence a table holds up to 10,000 rows.
+
 ``examples/v2_quickstart.py`` is a runnable end-to-end example that creates a collection,
 loads it, predicts, explains, evaluates and drops it again.
 

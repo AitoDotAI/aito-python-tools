@@ -10,10 +10,15 @@ The image contract it relies on (the free image, aito-core docker/free):
 - ``GET /version`` answers 200 without a key once the server is up; an authenticated
   ``GET /api/v2/schema`` proves the key.
 - HTTP on 9005, the Postgres wire on 5432, state on ``/io/state``.
+- ``JVM_XMX`` sets the heap (the image's default is 2g); an offline licence is read from
+  ``/run/secrets/aito-license`` at startup, and ``/version`` reports the licence state as
+  ``license.state`` and ``license.reason``.
 """
 
+import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -22,7 +27,9 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import stat
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, List, Optional
 
 from . import profiles
@@ -45,6 +52,19 @@ PROFILE_LABEL = 'ai.aito.profile'
 KEY_FILE = '/io/state/.aito-api-keys'
 #: What a profile written by `aito start` holds; `from_profile` refuses one missing any.
 PROFILE_FIELDS = ('instance_url', 'api_key', 'read_only_api_key', 'container', 'volume', 'image', 'port', 'sql_port')
+#: Optional profile fields: absent in profiles written before them, and empty when cleared.
+OPTIONAL_FIELDS = ('memory', 'license_file')
+#: Where `aito start --license-token/--license-file` keeps the licence: one owner-only file
+#: per profile, next to the credentials. The profile stores its path, never the token.
+LICENSE_DIR = profiles.CONFIG_DIR / 'licenses'
+#: The image's secret path: a Docker/Kubernetes secret mounts here, and so does this tool.
+LICENSE_MOUNT = '/run/secrets/aito-license'
+#: Which licence a container was started with (a digest, not the token): the engine reads the
+#: licence at startup, so a renewed one needs a new container.
+LICENSE_LABEL = 'ai.aito.license-sha256'
+#: The states in which a licence is in force (aito-core LicenseStatus.Paid).
+LICENSED_STATES = ('licensed', 'expiring', 'grace')
+_MEMORY = re.compile(r'[1-9][0-9]*[mMgG]')
 
 
 def default_container(profile: str) -> str:
@@ -74,6 +94,10 @@ class ServerConfig:
     image: str = PINNED_IMAGE
     port: int = DEFAULT_PORT
     sql_port: int = DEFAULT_SQL_PORT
+    #: the JVM heap (JVM_XMX), e.g. '6g'; None runs the image's default (2g)
+    memory: Optional[str] = None
+    #: the stored licence file mounted at LICENSE_MOUNT; None runs without a licence (free caps)
+    license_file: Optional[str] = None
 
     @property
     def url(self) -> str:
@@ -95,7 +119,8 @@ class ServerConfig:
                 f"`aito configure`?). {again} fills them in again.")
         try:
             return cls(profile=name, container=p['container'], volume=p['volume'], image=p['image'],
-                       port=int(p['port']), sql_port=int(p['sql_port']))
+                       port=int(p['port']), sql_port=int(p['sql_port']),
+                       memory=p.get('memory') or None, license_file=p.get('license_file') or None)
         except ValueError:
             raise LocalServerError(f"profile '{name}' has a non-numeric port; {again} fixes it")
 
@@ -103,9 +128,19 @@ class ServerConfig:
     def for_start(cls, name: str, **given) -> 'ServerConfig':
         """what `aito start` runs: the options given, else the profile's stored values, else defaults
 
-        So a rerun keeps the image, ports and names it ran with: only `aito upgrade` moves
-        the image, and a fallback SQL port stays put.
+        So a rerun keeps the image, ports, names, memory and licence it ran with: only `aito
+        upgrade` moves the image, and a fallback SQL port stays put. A licence given here
+        (``license_token`` or ``license_file``) is stored for the profile; ``no_license``
+        drops the stored one.
         """
+        token, lic_path, no_license = (given.pop('license_token', None), given.pop('license_file', None),
+                                       given.pop('no_license', False))
+        if sum(x is not None and x is not False for x in (token, lic_path, no_license or None)) > 1:
+            raise LocalServerError("give one of --license-token, --license-file and --no-license")
+        memory = given.get('memory')
+        if memory is not None and not _MEMORY.fullmatch(memory):
+            raise LocalServerError(
+                f"--memory {memory!r} is not a heap size: a whole number of megabytes or gigabytes, e.g. 6g or 4096m")
         stored = profiles.load_profile(name) or {}
         if stored.get('instance_url') and 'container' not in stored:
             # a profile from `aito configure` (a cloud or other instance): never overwrite it
@@ -130,7 +165,9 @@ class ServerConfig:
                       volume=pick('volume', default_volume(name)),
                       image=pick('image', PINNED_IMAGE),
                       port=int(pick('port', first_port)),
-                      sql_port=int(pick('sql_port', DEFAULT_SQL_PORT)))
+                      sql_port=int(pick('sql_port', DEFAULT_SQL_PORT)),
+                      memory=pick('memory', None) or None,
+                      license_file=stored.get('license_file') or None)
         except ValueError:
             raise LocalServerError(f"profile '{name}' has a non-numeric port; pass --port / --sql-port")
         for what, port in (('--port', cfg.port), ('--sql-port', cfg.sql_port)):
@@ -138,7 +175,61 @@ class ServerConfig:
                 raise LocalServerError(f"{what} {port} is not a usable port (1-65535)")
         if not cfg.container or not cfg.volume or not cfg.image:
             raise LocalServerError("--container, --volume and --image may not be empty")
+        # the licence last: every other option is checked before anything is written
+        if token is not None or lic_path is not None:
+            cfg.license_file = store_license(name, token=token, file=lic_path)
+        elif no_license:
+            cfg.license_file = None
+            clear_license(name)
         return cfg
+
+
+def _license_path(profile: str) -> Path:
+    return LICENSE_DIR / f'{profile}.license'
+
+
+def store_license(profile: str, token: Optional[str] = None, file: Optional[str] = None) -> str:
+    """keep the profile's licence in an owner-only file (0600, directory 0700); returns its path
+
+    A given file is copied, so moving or deleting the original does not break later starts.
+    The token is never printed, logged or written anywhere else.
+    """
+    if file is not None:
+        try:
+            token = Path(file).read_text()
+        except OSError as e:
+            raise LocalServerError(f"cannot read the licence file {file}: {e.strerror}")
+    token = (token or '').strip()
+    if not token:
+        raise LocalServerError("the licence is empty" + (f" ({file})" if file is not None else ""))
+    LICENSE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(LICENSE_DIR, stat.S_IRWXU)
+    path = _license_path(profile)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=str(LICENSE_DIR))  # created 0600
+    try:
+        with os.fdopen(fd, 'w') as f:
+            f.write(token + '\n')
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    profiles.save_profile(profile, {'license_file': str(path)})
+    return str(path)
+
+
+def clear_license(profile: str) -> None:
+    """drop the profile's licence: the next start runs with the free caps"""
+    if profiles.load_profile(profile) is not None:
+        profiles.save_profile(profile, {'license_file': ''})
+    path = _license_path(profile)
+    if path.exists():
+        path.unlink()
+
+
+def _license_digest(path: str) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
 
 
 def stored_keys(name: str) -> Dict[str, str]:
@@ -312,8 +403,14 @@ def _run_container(cfg: ServerConfig, keys: Dict[str, str]) -> None:
     try:
         with os.fdopen(fd, 'w') as f:
             f.write(f"READ_WRITE_APIKEY={keys['api_key']}\nAPIKEY={keys['read_only_api_key']}\n")
+            if cfg.memory:
+                f.write(f"JVM_XMX={cfg.memory}\n")
+        # The licence is a read-only file mount at the image's secret path, not an env var, so
+        # `docker inspect` shows its host path but never the token
+        lic = (['-v', f'{cfg.license_file}:{LICENSE_MOUNT}:ro',
+                '--label', f'{LICENSE_LABEL}={_license_digest(cfg.license_file)}'] if cfg.license_file else [])
         _docker('run', '-d', '--name', cfg.container, '--label', MANAGED_LABEL,
-                '--label', f'{PROFILE_LABEL}={cfg.profile}',
+                '--label', f'{PROFILE_LABEL}={cfg.profile}', *lic,
                 '--restart', 'unless-stopped',
                 '-p', f'127.0.0.1:{cfg.port}:9005', '-p', f'127.0.0.1:{cfg.sql_port}:5432',
                 '-v', f'{cfg.volume}:/io/state', '--env-file', env_path, cfg.image)
@@ -348,7 +445,7 @@ def _profile_on_port(port: int) -> Optional[str]:
 
 
 def _running_with(cfg: ServerConfig, keys: Dict[str, str]) -> bool:
-    """the managed container is up with exactly this image, these keys and these ports"""
+    """the managed container is up with exactly this image, keys, ports, memory and licence"""
     info = _inspect(cfg.container)
     if not info or not _is_managed(info) or not info['State'].get('Running'):
         return False
@@ -359,7 +456,10 @@ def _running_with(cfg: ServerConfig, keys: Dict[str, str]) -> bool:
     return (str(info.get('Image', '')).replace('sha256:', '') == _image_id(cfg.image)
             and env.get('READ_WRITE_APIKEY') == keys['api_key']
             and env.get('APIKEY') == keys['read_only_api_key']
-            and host_port('9005/tcp') == cfg.port and host_port('5432/tcp') == cfg.sql_port)
+            and host_port('9005/tcp') == cfg.port and host_port('5432/tcp') == cfg.sql_port
+            and env.get('JVM_XMX') == cfg.memory
+            and (info['Config'].get('Labels') or {}).get(LICENSE_LABEL)
+            == (_license_digest(cfg.license_file) if cfg.license_file else None))
 
 
 def start(cfg: ServerConfig, activate: Optional[bool] = None, log=say) -> Dict:
@@ -415,6 +515,7 @@ def start(cfg: ServerConfig, activate: Optional[bool] = None, log=say) -> Dict:
         state = 'started'
 
     _save(cfg, keys)
+    notes.extend(check_license(cfg))
     active = profiles.active_profile_name()
     if activate or (activate is None and profiles.load_profile(active) is None):
         profiles.set_active_profile(cfg.profile)
@@ -426,7 +527,43 @@ def start(cfg: ServerConfig, activate: Optional[bool] = None, log=say) -> Dict:
 def _save(cfg: ServerConfig, keys: Dict[str, str]) -> None:
     profiles.save_profile(cfg.profile, {
         'instance_url': cfg.url, **keys, 'container': cfg.container, 'volume': cfg.volume,
-        'image': cfg.image, 'port': str(cfg.port), 'sql_port': str(cfg.sql_port)})
+        'image': cfg.image, 'port': str(cfg.port), 'sql_port': str(cfg.sql_port),
+        'memory': cfg.memory or '', 'license_file': cfg.license_file or ''})
+
+
+def _get_json(url: str) -> Optional[Dict]:
+    """the JSON body of an unauthenticated GET, or None when there is no answer"""
+    try:
+        with urllib.request.urlopen(url, timeout=3.0) as r:
+            return json.loads(r.read().decode('utf-8'))
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+
+
+def license_state(cfg: ServerConfig) -> Optional[Dict]:
+    """the running server's `license` block from /version ({} when the engine reports none)"""
+    body = _get_json(f'{cfg.url}/version')
+    return None if body is None else (body.get('license') or {})
+
+
+def check_license(cfg: ServerConfig) -> List[str]:
+    """raise when a configured licence is not in force; notes for what cannot be checked
+
+    Without this, a licence the server cannot read or rejects leaves it on the free caps, which a
+    customer would only discover at the 10 001st row of a table.
+    """
+    if not cfg.license_file:
+        return []
+    lic = license_state(cfg)
+    if not lic:
+        return ["this engine does not report its licence state; `aito upgrade` moves to one that does"]
+    if lic.get('state') not in LICENSED_STATES:
+        raise LocalServerError(
+            f"Aito is up but its licence is not in force: state {lic.get('state')!r}, reason "
+            f"{lic.get('reason')!r}. The licence is mounted from {cfg.license_file}; the container runs as "
+            f"uid 1000 and must be able to read it. Give a new one with `aito start --license-file FILE`, "
+            f"or run on the free caps with `aito start --no-license`.")
+    return []
 
 
 def _emulation_note(image: str) -> Optional[str]:
@@ -489,6 +626,7 @@ def status(cfg: ServerConfig) -> Dict:
         'image': (info or {}).get('Config', {}).get('Image', cfg.image),
         'version_http': _get(f'{cfg.url}/version'),
         'key_accepted': _get(f'{cfg.url}/api/v2/schema', p.get('api_key')) == 200 if p.get('api_key') else None,
+        'license': license_state(cfg),
         'config': cfg,
         'active': profiles.active_profile_name() == cfg.profile,
     }
@@ -527,6 +665,7 @@ def rotate_keys(cfg: ServerConfig) -> Dict:
     _run_container(cfg, keys)
     profiles.save_profile(cfg.profile, keys)
     wait_healthy(cfg.url, keys['api_key'], container=cfg.container)
+    check_license(cfg)
     return {'keys': keys, 'was_running': was_running}
 
 
@@ -541,4 +680,5 @@ def upgrade(cfg: ServerConfig, image: str = PINNED_IMAGE, log=say) -> Dict:
     _run_container(cfg, keys)
     profiles.save_profile(cfg.profile, {'image': image})
     wait_healthy(cfg.url, keys['api_key'], container=cfg.container)
+    check_license(cfg)
     return {'from': before, 'to': image}

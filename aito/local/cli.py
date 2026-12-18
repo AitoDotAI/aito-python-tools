@@ -41,9 +41,31 @@ def _connection_block(cfg: server.ServerConfig, keys, active: bool) -> str:
 """
 
 
+def _license_token(a) -> Optional[str]:
+    """--license-token, read from stdin for `-` so the token stays out of the shell history"""
+    if a.license_token == '-':
+        return sys.stdin.readline().strip()
+    return a.license_token
+
+
+def _license_line(lic: Optional[dict], cfg: server.ServerConfig) -> str:
+    if lic is None:
+        return 'not checked: the server is not answering'
+    if not lic:
+        return 'not reported by this engine (`aito upgrade` moves to one that does)'
+    state, reason = lic.get('state', '?'), lic.get('reason')
+    per_table = (lic.get('limits') or {}).get('rowsPerTable')
+    caps = f", {per_table} rows per table" if state not in server.LICENSED_STATES and per_table else ""
+    tier = f" ({lic['tier']})" if lic.get('tier') else ""
+    warn = "  <- a licence is configured but NOT in force" if cfg.license_file and state not in server.LICENSED_STATES else ""
+    return f"{state}{tier}{': ' + reason if reason else ''}{caps}{warn}"
+
+
 def _cmd_start(a) -> int:
     cfg = server.ServerConfig.for_start(a.profile, container=a.container, volume=a.volume, image=a.image,
-                                        port=a.port, sql_port=a.sql_port)
+                                        port=a.port, sql_port=a.sql_port, memory=a.memory,
+                                        license_token=_license_token(a), license_file=a.license_file,
+                                        no_license=a.no_license)
     res = server.start(cfg, activate=True if a.activate else None)
     print(f"Aito is {res['state']} on {cfg.url} (ready in {res['seconds']:.1f}s, image "
           f"{cfg.image.split('@')[0].rsplit(':', 1)[-1]}, data in volume '{cfg.volume}').")
@@ -72,6 +94,12 @@ def _cmd_status(a) -> int:
         key_state = 'REFUSED (`aito keys --rotate` issues new ones)'
     print(f"  key        {key_state}")
     print(f"  SQL        127.0.0.1:{cfg.sql_port}   volume {cfg.volume}")
+    print(f"  memory     {cfg.memory or '2g (image default)'}")
+    # the path only: the licence itself is never printed
+    print(f"  licence    {_license_line(s['license'], cfg)}")
+    print(f"             {'from ' + cfg.license_file if cfg.license_file else 'none configured (free caps); `aito start --license-file FILE`'}")
+    if cfg.license_file and s['license'] and s['license'].get('state') not in server.LICENSED_STATES:
+        ok = False
     return 0 if ok else 1
 
 
@@ -149,6 +177,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--image', help='run another image than the stored one (first start: the one this SDK pins)')
     p.add_argument('--activate', action='store_true',
                    help='make this the active profile even if another one is active')
+    # Like --image and the ports: given once, stored in the profile, reused by every later
+    # start, `aito upgrade` and `aito keys --rotate`
+    p.add_argument('--memory', help='JVM heap for the server, e.g. 6g (default: the image\'s 2g); remembered')
+    lic = p.add_mutually_exclusive_group()
+    lic.add_argument('--license-file', metavar='FILE',
+                     help='an Aito licence file; copied to an owner-only file and remembered')
+    lic.add_argument('--license-token', metavar='TOKEN',
+                     help='an Aito licence token (`-` reads it from stdin, keeping it out of your shell '
+                          'history); remembered, never printed')
+    lic.add_argument('--no-license', action='store_true', help='drop the remembered licence (free caps)')
     p.set_defaults(func=_cmd_start)
 
     with_profile(sub.add_parser('status', help='is the local Aito up, and is the stored key accepted')) \

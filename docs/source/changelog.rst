@@ -4,6 +4,16 @@ Changelog
 Unreleased
 ----------
 
+- ``aito start`` takes a licence and a memory size for a customer install, given once and
+  remembered in the profile: ``--license-file FILE`` or ``--license-token TOKEN`` (``-`` reads
+  stdin), ``--no-license`` to drop it, and ``--memory 6g`` (the engine's ``JVM_XMX``; the image
+  default is 2g). Later starts, ``aito upgrade`` and ``aito keys --rotate`` reuse them, and a
+  changed one recreates the container. The licence is kept in an owner-only file, mounted
+  read-only at ``/run/secrets/aito-license`` and never printed. A licence the server does not
+  accept fails the start with the server's reason, instead of a server quietly on the free
+  caps. ``aito status`` shows the memory and the licence state with its reason (or the free
+  per-table cap); with a configured licence that is not in force it reports NOT READY.
+
 - ``docs/client-resilience.md``: a v2 batch is atomic on a single-node server, measured under
   SIGKILL and client timeouts at 1,000 rows and under SIGKILL at the 10 MB request limit
   (163,770 rows). The engine commits a batch in one step, so sizes in between are expected to

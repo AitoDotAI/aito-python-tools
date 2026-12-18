@@ -5,6 +5,7 @@ decisions around it: what a rerun reuses, when the profile is written, whose con
 may be replaced, and how an incomplete profile fails.
 """
 
+import dataclasses
 import os
 import tempfile
 from pathlib import Path
@@ -25,12 +26,17 @@ class FakeDocker:
         return self.containers.get(name)
 
     def run(self, cfg, keys):
-        self.runs.append((cfg.container, cfg.image, cfg.port, cfg.sql_port, dict(keys)))
+        self.runs.append((cfg.container, cfg.image, cfg.port, cfg.sql_port, dict(keys), dataclasses.replace(cfg)))
+        labels = {'ai.aito.managed-by': 'aitoai-cli', server.PROFILE_LABEL: cfg.profile}
+        env = [f"READ_WRITE_APIKEY={keys['api_key']}", f"APIKEY={keys['read_only_api_key']}"]
+        # what _run_container sets for a memory size and a licence, so _running_with can compare them
+        if getattr(cfg, 'memory', None):
+            env.append(f"JVM_XMX={cfg.memory}")
+        if getattr(cfg, 'license_file', None):
+            labels[server.LICENSE_LABEL] = server._license_digest(cfg.license_file)
         self.containers[cfg.container] = {
-            'State': {'Running': True},
-            'Config': {'Labels': {'ai.aito.managed-by': 'aitoai-cli', server.PROFILE_LABEL: cfg.profile},
-                       'Image': cfg.image,
-                       'Env': [f"READ_WRITE_APIKEY={keys['api_key']}", f"APIKEY={keys['read_only_api_key']}"]},
+            'State': {'Running': True, 'Status': 'running'},
+            'Config': {'Labels': labels, 'Image': cfg.image, 'Env': env},
             'Image': 'sha256:' + cfg.image[-8:],
             'HostConfig': {'PortBindings': {'9005/tcp': [{'HostPort': str(cfg.port)}],
                                             '5432/tcp': [{'HostPort': str(cfg.sql_port)}]}},
