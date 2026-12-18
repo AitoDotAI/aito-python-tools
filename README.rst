@@ -237,7 +237,7 @@ and point the variables at it:
   .. code-block:: console
 
     $ docker run -d -p 127.0.0.1:9005:9005 -e READ_WRITE_APIKEY=<rw-test-key> -e APIKEY=<ro-test-key> \
-        ghcr.io/aitohq/aito:v2.12.0
+        ghcr.io/aitohq/aito:v2.13.3
     $ export AITO_INSTANCE_URL=http://localhost:9005 AITO_API_KEY=<rw-test-key>
     $ export AITO_GROCERY_DEMO_INSTANCE_URL=$AITO_INSTANCE_URL AITO_GROCERY_DEMO_API_KEY=<rw-test-key>
     $ python tests/fixtures/grocery/seed.py

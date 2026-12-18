@@ -21,8 +21,8 @@ Unreleased
   outcome the recipe is now only an upsert into a keyed collection; the count-the-table path is
   gone.
 
-- ``aito start`` and ``aito upgrade`` run engine v2.12.0 (was v2.11.2), pinned by its
-  multi-arch digest. The SDK and CLI tests have run against v2.12.0 since 1.3.0.
+- ``aito start`` and ``aito upgrade`` run engine v2.13.3 (was v2.11.2 in 1.3.0), pinned by its
+  multi-arch digest. CI runs the SDK and CLI tests against v2.13.3 and v2.11.2.
 - The v1 ``AitoClient`` gives up on a request after 300 s by default (``timeout=300.0``), as the
   async requests already did; before, a server that accepted the connection and never answered
   blocked the caller forever. **A sync v1 request that takes longer than 300 s now raises a

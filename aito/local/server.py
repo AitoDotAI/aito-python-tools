@@ -36,8 +36,8 @@ from . import profiles
 
 #: The engine release this SDK version runs. Pinned by digest: a tag can be re-pointed,
 #: a digest cannot. Moves with SDK releases; ``aito upgrade`` applies it.
-PINNED_IMAGE = ('ghcr.io/aitohq/aito:v2.12.0'
-                '@sha256:1332fac7b1ce40b3ad8d66b3b6d85c3a0162d2883fc535cd64f80420e7ab7c93')
+PINNED_IMAGE = ('ghcr.io/aitohq/aito:v2.13.3'
+                '@sha256:0d504cfa785642eace8acc31efd02c623da0baef3edf5ee81af76711cf48dfa3')
 #: The volume name aito.ai/docker already tells people to use, so a user who started
 #: there keeps their data when they switch to ``aito start``.
 DEFAULT_VOLUME = 'aito-state'
