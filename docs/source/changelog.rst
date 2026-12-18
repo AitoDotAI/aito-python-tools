@@ -4,6 +4,24 @@ Changelog
 Unreleased
 ----------
 
+- ``aito start`` takes a licence and a memory size for a customer install, given once and
+  remembered in the profile: ``--license-file FILE`` or ``--license-token -`` (asks for it
+  without echo; a literal token warns that it lands in the process list and shell history),
+  ``--license-key -`` for an ONLINE licence key (``ak_live_...``, passed to the server as
+  ``AITO_LICENSE_KEY`` and validated by it against Aito's licence validator, which needs outbound HTTPS;
+  ``--license-api URL`` names another validator, https or this machine only, and is always shown),
+  ``--no-license`` to drop either, and ``--memory 6g`` (the engine's ``JVM_XMX``; the image default
+  is 2g; at least 1g, and at most 75% of the memory Docker has). Later starts, ``aito upgrade``
+  and ``aito keys --rotate`` reuse them, and a changed one recreates the container. The licence
+  is kept in an owner-only file and copied into the container at ``/run/secrets/aito-license``,
+  owned by the server's user, so it works whatever uid runs Docker (rootless Docker and Podman
+  included); it is never an environment variable and never printed. A licence the server does
+  not accept fails the start with the server's reason, before the server is reported up.
+  ``aito status`` shows the memory and the licence state with its reason (or the free per-table
+  cap), and NOT READY when a configured licence is not in force. Going back to 1.3.0 keeps the
+  running server as it is, but 1.3.0's ``aito upgrade`` or ``aito keys --rotate`` recreates it
+  without the licence and memory (the free caps and 2g) until a newer aitoai starts it again.
+
 - ``docs/client-resilience.md``: a v2 batch is atomic on a single-node server, measured under
   SIGKILL and client timeouts at 1,000 rows and under SIGKILL at the 10 MB request limit
   (163,770 rows). The engine commits a batch in one step, so sizes in between are expected to
@@ -11,8 +29,8 @@ Unreleased
   outcome the recipe is now only an upsert into a keyed collection; the count-the-table path is
   gone.
 
-- ``aito start`` and ``aito upgrade`` run engine v2.12.0 (was v2.11.2), pinned by its
-  multi-arch digest. The SDK and CLI tests have run against v2.12.0 since 1.3.0.
+- ``aito start`` and ``aito upgrade`` run engine v2.13.3 (was v2.11.2 in 1.3.0), pinned by its
+  multi-arch digest. CI runs the SDK and CLI tests against v2.13.3 and v2.11.2.
 - The v1 ``AitoClient`` gives up on a request after 300 s by default (``timeout=300.0``), as the
   async requests already did; before, a server that accepted the connection and never answered
   blocked the caller forever. **A sync v1 request that takes longer than 300 s now raises a

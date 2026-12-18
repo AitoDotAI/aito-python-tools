@@ -16,7 +16,7 @@ workflows:
       - run_sdk_and_cli_tests_linux:
           matrix: &engines
             parameters:
-              engine: [v2.11.2, v2.12.0]
+              engine: [v2.11.2, v2.13.3]
       - run_postgres_tests_linux
       - run_sdk_and_cli_tests_win
       - run_sdk_and_cli_tests_built_package:
@@ -304,7 +304,7 @@ jobs:
           POSTGRES_DB: circleci_test
           POSTGRES_USER: test
           POSTGRES_PASSWORD: test_pw
-      - image: ghcr.io/aitohq/aito:v2.12.0
+      - image: ghcr.io/aitohq/aito:v2.13.3
         environment: *local_engine_with_postgres
     environment:
       <<: *local_engine_environment
@@ -376,7 +376,7 @@ jobs:
           POSTGRES_DB: circleci_test
           POSTGRES_USER: test
           POSTGRES_PASSWORD: test_pw
-      - image: ghcr.io/aitohq/aito:v2.12.0
+      - image: ghcr.io/aitohq/aito:v2.13.3
         environment: *local_engine_with_postgres
     environment:
       <<: *local_engine_environment
@@ -408,7 +408,7 @@ jobs:
   run_alter_instance_db_tests:
     docker:
       - image: cimg/python:3.11
-      - image: ghcr.io/aitohq/aito:v2.12.0
+      - image: ghcr.io/aitohq/aito:v2.13.3
         environment: *local_engine_keys
     working_directory: ~/repo
     environment:
@@ -444,7 +444,7 @@ jobs:
   build_docs:
     docker:
       - image: cimg/python:3.11
-      - image: ghcr.io/aitohq/aito:v2.12.0
+      - image: ghcr.io/aitohq/aito:v2.13.3
         environment: *local_engine_keys
     environment: *local_engine_environment
     working_directory: ~/repo

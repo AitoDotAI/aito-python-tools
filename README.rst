@@ -105,6 +105,32 @@ prints the keys again (``--rotate`` replaces them), ``aito logs`` shows its log 
 ``[cli]`` extra. From Python, ``aito.Client()`` with no arguments uses ``AITO_URL`` and
 ``AITO_API_KEY`` if set, else the local server's profile.
 
+With a licence (a trial or production one), or a bigger data set than the default 2 GB heap
+holds, give them once; they are stored in the profile and every later ``aito start``,
+``aito upgrade`` and ``aito keys --rotate`` reuses them:
+
+  .. code-block:: console
+
+    $ aito start --license-file aito.license --memory 6g
+    $ aito status         # ... memory 6g, licence licensed (trial): valid until ...
+
+The licence is kept in an owner-only file next to the credentials and copied into the
+container at ``/run/secrets/aito-license``, owned by the server's user, so no file permissions
+need setting on the host; it is never printed. ``--license-token -`` asks for a token without
+echoing it, and ``--no-license`` drops it (the free caps again).
+
+An ONLINE licence key (``ak_live_...``) is given with ``aito start --license-key -`` instead: it
+goes to the server as ``AITO_LICENSE_KEY`` and the server validates it against Aito's licence
+validator, which needs outbound HTTPS from the machine. An online key given as a licence file or
+token is refused with a pointer to ``--license-key``. ``--license-api URL`` points the server at
+another validator (https, e.g. a proxy; plain http only on this machine); it is remembered, and
+``aito start`` and ``aito status`` show it whenever it is not the default. Like the API keys, an
+online key is visible to anyone who can run ``docker inspect`` on the container; unlike them, it
+could license another server, so run it on a host you trust. A start whose licence the
+server does not accept fails with the server's reason rather than running on the free caps.
+``--memory`` may take up to 75% of the memory Docker has. Without a licence a table holds up to
+10,000 rows.
+
 ``examples/v2_quickstart.py`` is a runnable end-to-end example that creates a collection,
 loads it, predicts, explains, evaluates and drops it again.
 
@@ -222,7 +248,7 @@ and point the variables at it:
   .. code-block:: console
 
     $ docker run -d -p 127.0.0.1:9005:9005 -e READ_WRITE_APIKEY=<rw-test-key> -e APIKEY=<ro-test-key> \
-        ghcr.io/aitohq/aito:v2.12.0
+        ghcr.io/aitohq/aito:v2.13.3
     $ export AITO_INSTANCE_URL=http://localhost:9005 AITO_API_KEY=<rw-test-key>
     $ export AITO_GROCERY_DEMO_INSTANCE_URL=$AITO_INSTANCE_URL AITO_GROCERY_DEMO_API_KEY=<rw-test-key>
     $ python tests/fixtures/grocery/seed.py
