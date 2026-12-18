@@ -1,8 +1,8 @@
 Changelog
 =========
 
-Unreleased
-----------
+1.4.0
+-----
 
 - ``aito start`` takes a licence and a memory size for a customer install, given once and
   remembered in the profile: ``--license-file FILE`` or ``--license-token -`` (asks for it
