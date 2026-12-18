@@ -146,7 +146,8 @@ class TestALicenceTheServerDoesNotAcceptIsLoud(LicenceAndMemoryCase):
 
 
 class TestTheContainerGetsThem(LicenceAndMemoryCase):
-    """the real `docker run` arguments (the other cases fake the run itself)"""
+    """the real `docker create` arguments (the other cases fake the run itself); the licence copy is
+    TestTheLicenceIsCopiedInNotMounted"""
 
     #: captured at import, before LocalServerCase patches _run_container with the fake
     REAL_RUN = staticmethod(server._run_container)
@@ -154,8 +155,8 @@ class TestTheContainerGetsThem(LicenceAndMemoryCase):
     def run_args(self, cfg):
         seen = {}
 
-        def docker(*args, check=True, capture=True):
-            if args[0] == 'run':
+        def docker(*args, check=True, capture=True, input=None):
+            if args[0] == 'create':
                 seen['args'] = args
                 seen['env'] = Path(args[args.index('--env-file') + 1]).read_text()
             return mock.Mock(returncode=0, stdout='', stderr='')
@@ -163,12 +164,6 @@ class TestTheContainerGetsThem(LicenceAndMemoryCase):
         with mock.patch.object(server, '_docker', docker):
             self.REAL_RUN(cfg, {'api_key': 'rw', 'read_only_api_key': 'ro'})
         return seen
-
-    def test_the_licence_is_mounted_read_only_at_the_secret_path(self):
-        lic = server.store_license('local', token=TOKEN)
-        seen = self.run_args(server.ServerConfig(license_file=lic))
-        self.assertIn(f'{lic}:/run/secrets/aito-license:ro', seen['args'])
-        self.assertNotIn(TOKEN, ' '.join(seen['args']) + seen['env'])
 
     def test_memory_goes_in_as_jvm_xmx(self):
         seen = self.run_args(server.ServerConfig(memory='6g'))
@@ -227,3 +222,194 @@ class TestTheTokenFromStdin(LicenceAndMemoryCase):
         self.assertEqual(rc, 0, out.getvalue())
         self.assertEqual(Path(profiles.load_profile('local')['license_file']).read_text().strip(), TOKEN)
         self.assertNotIn(TOKEN, out.getvalue())
+
+
+# ---- #114 review (CPO, 18.12.2026) -------------------------------------------------------------
+
+import tarfile  # noqa: E402
+
+
+def _docker_recorder(fail_cp=False):
+    calls = []
+
+    def docker(*args, check=True, capture=True, input=None):
+        calls.append({'args': args, 'input': input,
+                      'env': (Path(args[args.index('--env-file') + 1]).read_text() if '--env-file' in args else None)})
+        bad = fail_cp and args[0] == 'cp'
+        return mock.Mock(returncode=1 if bad else 0, stdout='', stderr='no such directory' if bad else '')
+    return calls, docker
+
+
+class TestTheLicenceIsCopiedInNotMounted(LicenceAndMemoryCase):
+    """a bind mount of a 0600 file is unreadable to the image's uid 1000 on a Linux host whose user
+    is another uid (and under rootless Docker/Podman); a copy owned 1000:1000 works everywhere"""
+    REAL_RUN = staticmethod(server._run_container)
+
+    def run_real(self, cfg, fail_cp=False):
+        calls, docker = _docker_recorder(fail_cp)
+        with mock.patch.object(server, '_docker', docker):
+            self.REAL_RUN(cfg, {'api_key': 'rw', 'read_only_api_key': 'ro'})
+        return calls
+
+    def test_create_then_copy_a_1000_owned_0400_licence_then_start(self):
+        lic = server.store_license('local', token=TOKEN)
+        calls = self.run_real(server.ServerConfig(license_file=lic))
+        verbs = [c['args'][0] for c in calls]
+        self.assertEqual(verbs, ['create', 'cp', 'start'])
+        create, cp = calls[0]['args'], calls[1]
+        self.assertFalse([a for a in create if 'aito-license' in a], "the licence is still bind-mounted")
+        self.assertIn(f'{server.LICENSE_LABEL}={server._license_digest(lic)}', create)
+        self.assertEqual(cp['args'], ('cp', '-a', '-', 'aito:/run/'))
+        with tarfile.open(fileobj=__import__('io').BytesIO(cp['input'])) as tar:
+            entry = tar.getmember('secrets/aito-license')
+            self.assertEqual((entry.uid, entry.gid, entry.mode), (1000, 1000, 0o400))
+            self.assertEqual(tar.extractfile(entry).read().decode().strip(), TOKEN)
+        self.assertNotIn(TOKEN, ' '.join(a for c in calls for a in c['args']) + (calls[0]['env'] or ''))
+
+    def test_the_copy_does_not_depend_on_who_owns_the_host_file(self):
+        # the stored file is 0600 and owned by whoever ran `aito start` (uid 1001 on a CI runner,
+        # 0 under sudo); the container gets its own 1000-owned copy either way
+        lic = server.store_license('local', token=TOKEN)
+        with mock.patch.object(os, 'getuid', lambda: 1001), mock.patch.object(os, 'getgid', lambda: 1001):
+            calls = self.run_real(server.ServerConfig(license_file=lic))
+        with tarfile.open(fileobj=__import__('io').BytesIO(calls[1]['input'])) as tar:
+            self.assertEqual(tar.getmember('secrets/aito-license').uid, 1000)
+
+    def test_a_failed_copy_removes_the_container_and_says_so(self):
+        # a created container without its licence must not be left for the next start to adopt
+        lic = server.store_license('local', token=TOKEN)
+        calls, docker = _docker_recorder(fail_cp=True)
+        with mock.patch.object(server, '_docker', docker):
+            with self.assertRaises(server.LocalServerError) as ctx:
+                self.REAL_RUN(server.ServerConfig(license_file=lic), {'api_key': 'rw', 'read_only_api_key': 'ro'})
+        self.assertIn('licence', str(ctx.exception))
+        self.assertEqual([c['args'][:3] for c in calls if c['args'][0] in ('rm', 'start')], [('rm', '-f', 'aito')])
+
+    def test_without_a_licence_there_is_no_copy(self):
+        calls = self.run_real(server.ServerConfig())
+        self.assertEqual([c['args'][0] for c in calls], ['create', 'start'])
+
+
+class TestTheTokenStaysOutOfHistory(LicenceAndMemoryCase):
+    def test_a_literal_token_warns_on_stderr(self):
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), mock.patch('sys.stderr', err):
+            rc = cli.main(['start', '--license-token', TOKEN])
+        self.assertEqual(rc, 0)
+        self.assertIn('--license-token -', err.getvalue())
+        self.assertNotIn(TOKEN, err.getvalue())
+
+    def test_dash_on_a_terminal_asks_without_echo(self):
+        tty = io.StringIO()
+        tty.isatty = lambda: True
+        with redirect_stdout(io.StringIO()), mock.patch('sys.stdin', tty), \
+                mock.patch('getpass.getpass', return_value=TOKEN) as ask:
+            rc = cli.main(['start', '--license-token', '-'])
+        self.assertEqual(rc, 0)
+        ask.assert_called_once()
+        self.assertEqual(Path(profiles.load_profile('local')['license_file']).read_text().strip(), TOKEN)
+
+
+class TestAProfileWrittenBy130(LicenceAndMemoryCase):
+    """a credentials file exactly as aitoai 1.3.0 wrote it: no memory or licence fields"""
+    PROFILE_130 = (
+        "[local]\n"
+        "instance_url = http://127.0.0.1:9005\n"
+        "api_key = 0123456789abcdef0123456789abcdef0123456789abcdef\n"
+        "read_only_api_key = fedcba9876543210fedcba9876543210fedcba9876543210\n"
+        "container = aito\n"
+        "volume = aito-state\n"
+        "image = ghcr.io/aitohq/aito:v2.11.2@sha256:" + "a" * 64 + "\n"
+        "port = 9005\n"
+        "sql_port = 5432\n")
+
+    def setUp(self):
+        super().setUp()
+        profiles.CREDENTIALS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        profiles.CREDENTIALS_FILE.write_text(self.PROFILE_130)
+
+    def test_status_upgrade_and_rotate_load_it(self):
+        cfg = server.ServerConfig.from_profile('local')
+        self.assertEqual((cfg.memory, cfg.license_file, cfg.port), (None, None, 9005))
+
+    def test_a_plain_start_keeps_its_keys_and_runs_without_a_licence(self):
+        res = self.start()
+        self.assertEqual(res['keys']['api_key'], '0123456789abcdef0123456789abcdef0123456789abcdef')
+        self.assertIsNone(self.last_run()[5].license_file)
+
+    def test_a_licence_can_be_added_to_it(self):
+        self.start(license_token=TOKEN, memory='4g')
+        cfg = server.ServerConfig.from_profile('local')
+        self.assertEqual((cfg.memory, bool(cfg.license_file)), ('4g', True))
+
+
+class TestMemoryWithinWhatDockerHas(LicenceAndMemoryCase):
+    def test_below_the_floor_is_refused(self):
+        for memory in ('512m', '1023m'):
+            with self.assertRaises(server.LocalServerError, msg=memory):
+                server.ServerConfig.for_start('local', memory=memory)
+        server.ServerConfig.for_start('local', memory='1g')
+
+    def test_more_than_three_quarters_of_dockers_memory_is_refused(self):
+        # under --restart unless-stopped, an OOM-killed JVM would restart forever
+        with mock.patch.object(server, '_docker_memory', lambda: 8 * 1024 ** 3):
+            with self.assertRaises(server.LocalServerError) as ctx:
+                self.start(memory='7g')
+            self.assertIn('6g', str(ctx.exception))
+            self.assertEqual(self.docker.runs, [])
+            self.start(memory='6g')
+
+    def test_an_unknown_docker_memory_does_not_block(self):
+        with mock.patch.object(server, '_docker_memory', lambda: None):
+            self.start(memory='64g')
+
+
+class TestTheLicenceCheckIsNotFooledByASlowServer(LicenceAndMemoryCase):
+    def test_no_answer_is_retried_then_a_clear_failure(self):
+        answers = iter([None, None, self.version])
+        with mock.patch.object(server, '_get_json', lambda url: next(answers)), \
+                mock.patch.object(server.time, 'sleep', lambda s: None):
+            res = self.start(license_token=TOKEN)
+        self.assertEqual(res['notes'], [])
+
+    def test_a_server_that_never_answers_is_not_called_licence_unaware(self):
+        clock = iter(range(0, 10_000, 5))
+        with mock.patch.object(server, '_get_json', lambda url: None), \
+                mock.patch.object(server.time, 'sleep', lambda s: None), \
+                mock.patch.object(server.time, 'monotonic', lambda: next(clock)):
+            with self.assertRaises(server.LocalServerError) as ctx:
+                self.start(license_token=TOKEN)
+        self.assertIn('did not answer', str(ctx.exception))
+        self.assertNotIn('does not report', str(ctx.exception))
+
+
+class TestADeletedStoredLicence(LicenceAndMemoryCase):
+    def test_says_how_to_give_it_again(self):
+        self.start(license_token=TOKEN)
+        Path(profiles.load_profile('local')['license_file']).unlink()
+        self.docker.containers['aito']['State']['Running'] = False
+        with self.assertRaises(server.LocalServerError) as ctx:
+            self.start()
+        self.assertIn('--license-file', str(ctx.exception))
+
+
+class TestNoPartialProfile(LicenceAndMemoryCase):
+    def test_a_start_that_fails_before_running_writes_no_profile(self):
+        def no_docker():
+            raise server.LocalServerError('Docker is not installed')
+        with mock.patch.object(server, 'check_docker', no_docker):
+            with self.assertRaises(server.LocalServerError):
+                self.start(license_token=TOKEN, memory='4g')
+        self.assertIsNone(profiles.load_profile('local'))
+
+
+class TestAnUnacceptedLicenceIsNeverReportedUp(LicenceAndMemoryCase):
+    def test_the_cli_prints_no_up_message(self):
+        self.version = {'license': {'state': 'invalid', 'reason': 'the licence is not valid base64url'}}
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), mock.patch('sys.stderr', err), \
+                mock.patch('sys.stdin', io.StringIO(TOKEN + '\n')):
+            rc = cli.main(['start', '--license-token', '-'])
+        self.assertEqual(rc, 1)
+        self.assertNotIn('Aito is', out.getvalue())
+        self.assertIn('not valid base64url', err.getvalue())

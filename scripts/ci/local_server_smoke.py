@@ -58,6 +58,38 @@ def status_of(url, key):
         return e.code
 
 
+def licence_path():
+    """`aito start --license-file` with the host file owned by the runner's user (uid 1001 on
+    GitHub's runners, not the image's uid 1000) and 0600: the container must still read it.
+
+    A bogus licence is enough: a server that READ the file reports it `invalid`, one that could
+    not read it reports `free`. The start must fail with the server's reason, no traceback, and
+    never print the licence; `--no-license` then runs it on the free caps again.
+    """
+    secret_dir = tempfile.mkdtemp(prefix='aito-ci-secret-')            # 0700
+    path = os.path.join(secret_dir, 'aito-license')
+    bogus = 'not-a-licence-' + os.urandom(6).hex()
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600), 'w') as f:
+        f.write(bogus + '\n')
+    print(f"licence file owned by uid {os.stat(path).st_uid}, mode {oct(os.stat(path).st_mode & 0o777)}")
+    res = aito('start', '--license-file', path, '--memory', '1g', check=False)
+    out = res.stdout + res.stderr
+    assert 'Traceback' not in out, "aito start crashed on a bad licence"
+    assert bogus not in out, "aito start printed the licence"
+    if 'does not report its licence state' in out:
+        print("SKIP licence check: this engine does not report licence states")
+    else:
+        assert res.returncode == 1, f"a bogus licence was accepted (exit {res.returncode})"
+        assert "state 'invalid'" in out, ("the server did not READ the licence (a file the container "
+                                          "cannot read reports 'free'): " + out)
+        print("licence: copied in and read by the container (state invalid, as a bogus one should be)")
+    res = aito('start', '--no-license')
+    st = aito('status')
+    assert 'memory     1g' in st.stdout, "--memory was not remembered"
+    assert 'none configured' in st.stdout, "--no-license did not drop the licence"
+    aito('stop')
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--expect-refusal', metavar='PHRASE')
@@ -112,6 +144,7 @@ def main():
     for word in ('serve', 'run', 'up'):
         res = aito(word, check=False)
         assert res.returncode == 2 and 'aito start' in res.stderr, word
+    licence_path()
     print(f"OK: the whole path in {time.monotonic() - t0:.1f}s")
 
 

@@ -5,14 +5,19 @@ Unreleased
 ----------
 
 - ``aito start`` takes a licence and a memory size for a customer install, given once and
-  remembered in the profile: ``--license-file FILE`` or ``--license-token TOKEN`` (``-`` reads
-  stdin), ``--no-license`` to drop it, and ``--memory 6g`` (the engine's ``JVM_XMX``; the image
-  default is 2g). Later starts, ``aito upgrade`` and ``aito keys --rotate`` reuse them, and a
-  changed one recreates the container. The licence is kept in an owner-only file, mounted
-  read-only at ``/run/secrets/aito-license`` and never printed. A licence the server does not
-  accept fails the start with the server's reason, instead of a server quietly on the free
-  caps. ``aito status`` shows the memory and the licence state with its reason (or the free
-  per-table cap); with a configured licence that is not in force it reports NOT READY.
+  remembered in the profile: ``--license-file FILE`` or ``--license-token -`` (asks for it
+  without echo; a literal token warns that it lands in the process list and shell history),
+  ``--no-license`` to drop it, and ``--memory 6g`` (the engine's ``JVM_XMX``; the image default
+  is 2g; at least 1g, and at most 75% of the memory Docker has). Later starts, ``aito upgrade``
+  and ``aito keys --rotate`` reuse them, and a changed one recreates the container. The licence
+  is kept in an owner-only file and copied into the container at ``/run/secrets/aito-license``,
+  owned by the server's user, so it works whatever uid runs Docker (rootless Docker and Podman
+  included); it is never an environment variable and never printed. A licence the server does
+  not accept fails the start with the server's reason, before the server is reported up.
+  ``aito status`` shows the memory and the licence state with its reason (or the free per-table
+  cap), and NOT READY when a configured licence is not in force. Going back to 1.3.0 keeps the
+  running server as it is, but 1.3.0's ``aito upgrade`` or ``aito keys --rotate`` recreates it
+  without the licence and memory (the free caps and 2g) until a newer aitoai starts it again.
 
 - ``docs/client-resilience.md``: a v2 batch is atomic on a single-node server, measured under
   SIGKILL and client timeouts at 1,000 rows and under SIGKILL at the 10 MB request limit

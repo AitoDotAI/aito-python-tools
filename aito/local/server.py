@@ -11,11 +11,12 @@ The image contract it relies on (the free image, aito-core docker/free):
   ``GET /api/v2/schema`` proves the key.
 - HTTP on 9005, the Postgres wire on 5432, state on ``/io/state``.
 - ``JVM_XMX`` sets the heap (the image's default is 2g); an offline licence is read from
-  ``/run/secrets/aito-license`` at startup, and ``/version`` reports the licence state as
-  ``license.state`` and ``license.reason``.
+  ``/run/secrets/aito-license`` at startup by the image's user, uid 1000, and ``/version``
+  reports the licence state as ``license.state`` and ``license.reason``.
 """
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -28,6 +29,7 @@ import time
 import urllib.error
 import urllib.request
 import stat
+import tarfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -57,14 +59,33 @@ OPTIONAL_FIELDS = ('memory', 'license_file')
 #: Where `aito start --license-token/--license-file` keeps the licence: one owner-only file
 #: per profile, next to the credentials. The profile stores its path, never the token.
 LICENSE_DIR = profiles.CONFIG_DIR / 'licenses'
-#: The image's secret path: a Docker/Kubernetes secret mounts here, and so does this tool.
+#: The image's secret path. This tool COPIES the licence there (owned by the image's user, uid
+#: 1000, mode 0400) rather than bind-mounting the host file: a 0600 host file is unreadable to
+#: uid 1000 on a Linux host whose user is another uid, and under rootless Docker or Podman.
 LICENSE_MOUNT = '/run/secrets/aito-license'
+IMAGE_UID = 1000
 #: Which licence a container was started with (a digest, not the token): the engine reads the
 #: licence at startup, so a renewed one needs a new container.
 LICENSE_LABEL = 'ai.aito.license-sha256'
 #: The states in which a licence is in force (aito-core LicenseStatus.Paid).
 LICENSED_STATES = ('licensed', 'expiring', 'grace')
-_MEMORY = re.compile(r'[1-9][0-9]*[mMgG]')
+_MEMORY = re.compile(r'([1-9][0-9]*)([mMgG])')
+#: below this the engine cannot load even a small data set
+MIN_MEMORY_MB = 1024
+#: the heap may take at most this share of Docker's memory: the JVM needs room beyond its heap,
+#: and an OOM-killed server under --restart unless-stopped would restart forever
+MAX_MEMORY_SHARE = 0.75
+#: how long a configured licence's state may take to appear on /version after a start
+LICENSE_CHECK_TIMEOUT = 30.0
+
+
+def _memory_mb(memory: str) -> int:
+    n, unit = _MEMORY.fullmatch(memory).groups()
+    return int(n) * (1024 if unit in 'gG' else 1)
+
+
+def _mb_text(mb: int) -> str:
+    return f'{mb // 1024}g' if mb % 1024 == 0 else f'{mb}m'
 
 
 def default_container(profile: str) -> str:
@@ -141,6 +162,8 @@ class ServerConfig:
         if memory is not None and not _MEMORY.fullmatch(memory):
             raise LocalServerError(
                 f"--memory {memory!r} is not a heap size: a whole number of megabytes or gigabytes, e.g. 6g or 4096m")
+        if memory is not None and _memory_mb(memory) < MIN_MEMORY_MB:
+            raise LocalServerError(f"--memory {memory} is too small: the server needs at least 1g")
         stored = profiles.load_profile(name) or {}
         if stored.get('instance_url') and 'container' not in stored:
             # a profile from `aito configure` (a cloud or other instance): never overwrite it
@@ -215,7 +238,8 @@ def store_license(profile: str, token: Optional[str] = None, file: Optional[str]
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
-    profiles.save_profile(profile, {'license_file': str(path)})
+    # the profile names it only when the start succeeds far enough to save (start/_save), so a
+    # start that fails early leaves no partial profile behind
     return str(path)
 
 
@@ -228,8 +252,30 @@ def clear_license(profile: str) -> None:
         path.unlink()
 
 
+def _license_bytes(path: str) -> bytes:
+    try:
+        return Path(path).read_bytes()
+    except OSError:
+        raise LocalServerError(
+            f"the stored licence {path} is gone (deleted or moved?). Give it again with "
+            f"`aito start --license-file FILE`, or run on the free caps with `aito start --no-license`.")
+
+
 def _license_digest(path: str) -> str:
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+    return hashlib.sha256(_license_bytes(path)).hexdigest()[:16]
+
+
+def _license_tar(token: bytes) -> bytes:
+    """a tar stream for `docker cp - CTR:/run/`: secrets/aito-license owned by the image's user, 0400"""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w') as tar:
+        d = tarfile.TarInfo('secrets')
+        d.type, d.mode, d.mtime = tarfile.DIRTYPE, 0o755, int(time.time())
+        tar.addfile(d)
+        f = tarfile.TarInfo('secrets/aito-license')
+        f.size, f.mode, f.uid, f.gid, f.mtime = len(token), 0o400, IMAGE_UID, IMAGE_UID, int(time.time())
+        tar.addfile(f, io.BytesIO(token))
+    return buf.getvalue()
 
 
 def stored_keys(name: str) -> Dict[str, str]:
@@ -241,11 +287,15 @@ def stored_keys(name: str) -> Dict[str, str]:
     return {'api_key': p['api_key'], 'read_only_api_key': p['read_only_api_key']}
 
 
-def _docker(*args: str, check: bool = True, capture: bool = True) -> subprocess.CompletedProcess:
+def _docker(*args: str, check: bool = True, capture: bool = True,
+            input: Optional[bytes] = None) -> subprocess.CompletedProcess:
+    """run docker; `input` is bytes for its stdin (a tar stream for `docker cp -`)"""
     try:
-        res = subprocess.run(['docker', *args], text=True,
+        res = subprocess.run(['docker', *args], text=input is None, input=input,
                              stdout=subprocess.PIPE if capture else None,
                              stderr=subprocess.PIPE if capture else None)
+        if input is not None and capture:
+            res.stdout, res.stderr = (res.stdout or b'').decode(errors='replace'), (res.stderr or b'').decode(errors='replace')
     except FileNotFoundError:
         raise LocalServerError(
             "Docker is not installed. `aito start` runs Aito in Docker: install Docker Desktop "
@@ -405,17 +455,25 @@ def _run_container(cfg: ServerConfig, keys: Dict[str, str]) -> None:
             f.write(f"READ_WRITE_APIKEY={keys['api_key']}\nAPIKEY={keys['read_only_api_key']}\n")
             if cfg.memory:
                 f.write(f"JVM_XMX={cfg.memory}\n")
-        # The licence is a read-only file mount at the image's secret path, not an env var, so
-        # `docker inspect` shows its host path but never the token
-        lic = (['-v', f'{cfg.license_file}:{LICENSE_MOUNT}:ro',
-                '--label', f'{LICENSE_LABEL}={_license_digest(cfg.license_file)}'] if cfg.license_file else [])
-        _docker('run', '-d', '--name', cfg.container, '--label', MANAGED_LABEL,
+        token = _license_bytes(cfg.license_file) if cfg.license_file else None
+        lic = ['--label', f'{LICENSE_LABEL}={hashlib.sha256(token).hexdigest()[:16]}'] if token else []
+        _docker('create', '--name', cfg.container, '--label', MANAGED_LABEL,
                 '--label', f'{PROFILE_LABEL}={cfg.profile}', *lic,
                 '--restart', 'unless-stopped',
                 '-p', f'127.0.0.1:{cfg.port}:9005', '-p', f'127.0.0.1:{cfg.sql_port}:5432',
                 '-v', f'{cfg.volume}:/io/state', '--env-file', env_path, cfg.image)
     finally:
         os.unlink(env_path)
+    if token:
+        # Copied in, not bind-mounted: owned by the image's user and 0400, whoever owns the host
+        # file and whatever runs Docker (rootless Docker, Podman, Docker Desktop). Never an env var,
+        # so `docker inspect` does not show it. Every recreate copies it again.
+        res = _docker('cp', '-a', '-', f'{cfg.container}:/run/', check=False, input=_license_tar(token))
+        if res.returncode != 0:
+            _docker('rm', '-f', cfg.container, check=False)
+            raise LocalServerError(
+                f"could not copy the licence into the container: {(res.stderr or '').strip() or res.returncode}")
+    _docker('start', cfg.container)
 
 
 def _remove_managed(container: str, profile: str) -> None:
@@ -469,6 +527,7 @@ def start(cfg: ServerConfig, activate: Optional[bool] = None, log=say) -> Dict:
     plain `docker run` generated into the same volume, else new ones.
     """
     check_docker()
+    _check_memory(cfg)
     stored = profiles.load_profile(cfg.profile) or {}
     notes: List[str] = []
     if stored.get('api_key') and stored.get('read_only_api_key'):
@@ -524,6 +583,30 @@ def start(cfg: ServerConfig, activate: Optional[bool] = None, log=say) -> Dict:
             'active': active == cfg.profile, 'notes': notes}
 
 
+def _docker_memory() -> Optional[int]:
+    """the memory Docker can give containers, in bytes (Docker Desktop's VM size), if it says"""
+    res = _docker('info', '--format', '{{.MemTotal}}', check=False)
+    try:
+        return int(res.stdout.strip()) if res.returncode == 0 else None
+    except ValueError:
+        return None
+
+
+def _check_memory(cfg: ServerConfig) -> None:
+    if not cfg.memory:
+        return
+    total = _docker_memory()
+    if not total:
+        return
+    most = int(total / 1024 ** 2 * MAX_MEMORY_SHARE) // 1024 * 1024   # whole gigabytes
+    if _memory_mb(cfg.memory) > most:
+        raise LocalServerError(
+            f"--memory {cfg.memory} is more than this Docker can give it: Docker has "
+            f"{total / 1024 ** 3:.1f} GB, and the heap may take at most {MAX_MEMORY_SHARE:.0%} of it "
+            f"({_mb_text(max(most, MIN_MEMORY_MB))}), or the server is killed and restarted in a loop. "
+            f"Pass a smaller --memory, or give Docker more memory (Docker Desktop: Settings, Resources).")
+
+
 def _save(cfg: ServerConfig, keys: Dict[str, str]) -> None:
     profiles.save_profile(cfg.profile, {
         'instance_url': cfg.url, **keys, 'container': cfg.container, 'volume': cfg.volume,
@@ -554,15 +637,22 @@ def check_license(cfg: ServerConfig) -> List[str]:
     """
     if not cfg.license_file:
         return []
+    deadline = time.monotonic() + LICENSE_CHECK_TIMEOUT
     lic = license_state(cfg)
+    while lic is None and time.monotonic() < deadline:
+        time.sleep(1.0)
+        lic = license_state(cfg)
+    if lic is None:
+        raise LocalServerError(
+            f"Aito did not answer {cfg.url}/version within {LICENSE_CHECK_TIMEOUT:.0f}s, so whether its "
+            f"licence is in force is unknown. See `aito logs`, then `aito status`.")
     if not lic:
         return ["this engine does not report its licence state; `aito upgrade` moves to one that does"]
     if lic.get('state') not in LICENSED_STATES:
         raise LocalServerError(
             f"Aito is up but its licence is not in force: state {lic.get('state')!r}, reason "
-            f"{lic.get('reason')!r}. The licence is mounted from {cfg.license_file}; the container runs as "
-            f"uid 1000 and must be able to read it. Give a new one with `aito start --license-file FILE`, "
-            f"or run on the free caps with `aito start --no-license`.")
+            f"{lic.get('reason')!r}. Give another with `aito start --license-file FILE` (or check the "
+            f"one stored at {cfg.license_file}), or run on the free caps with `aito start --no-license`.")
     return []
 
 

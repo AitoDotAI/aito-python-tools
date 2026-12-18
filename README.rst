@@ -114,11 +114,13 @@ holds, give them once; they are stored in the profile and every later ``aito sta
     $ aito start --license-file aito.license --memory 6g
     $ aito status         # ... memory 6g, licence licensed (trial): valid until ...
 
-The licence is copied to an owner-only file next to the credentials and mounted read-only into
-the container at ``/run/secrets/aito-license``; it is never printed. ``--license-token -``
-reads a token from stdin instead, and ``--no-license`` drops it (the free caps again). A start
-whose licence the server does not accept fails with the server's reason rather than running
-on the free caps. Without a licence a table holds up to 10,000 rows.
+The licence is kept in an owner-only file next to the credentials and copied into the
+container at ``/run/secrets/aito-license``, owned by the server's user, so no file permissions
+need setting on the host; it is never printed. ``--license-token -`` asks for a token without
+echoing it, and ``--no-license`` drops it (the free caps again). A start whose licence the
+server does not accept fails with the server's reason rather than running on the free caps.
+``--memory`` may take up to 75% of the memory Docker has. Without a licence a table holds up to
+10,000 rows.
 
 ``examples/v2_quickstart.py`` is a runnable end-to-end example that creates a collection,
 loads it, predicts, explains, evaluates and drops it again.

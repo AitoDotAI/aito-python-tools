@@ -42,9 +42,16 @@ def _connection_block(cfg: server.ServerConfig, keys, active: bool) -> str:
 
 
 def _license_token(a) -> Optional[str]:
-    """--license-token, read from stdin for `-` so the token stays out of the shell history"""
+    """--license-token; `-` reads it without echo on a terminal, else from the piped stdin"""
     if a.license_token == '-':
+        if sys.stdin.isatty():
+            import getpass
+            return getpass.getpass('Aito licence token (not echoed): ').strip()
         return sys.stdin.readline().strip()
+    if a.license_token is not None:
+        print("aito start: a token given on the command line is visible to other users in the process "
+              "list and stays in your shell history; use `--license-token -` (it asks for it) or "
+              "`--license-file FILE` instead.", file=sys.stderr)
     return a.license_token
 
 
