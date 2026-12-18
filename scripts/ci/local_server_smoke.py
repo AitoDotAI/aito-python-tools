@@ -27,13 +27,13 @@ import urllib.request
 IMAGE = os.environ.get('AITO_SMOKE_IMAGE') or None
 
 
-def aito(*args, check=True):
+def aito(*args, check=True, stdin=None):
     if IMAGE and args and args[0] == 'start':
         args = (*args, '--image', IMAGE)
     exe = shutil.which('aito')
     assert exe, "the `aito` console script is not on PATH; was the package installed?"
     t = time.monotonic()
-    res = subprocess.run([exe, *args], capture_output=True, text=True)
+    res = subprocess.run([exe, *args], capture_output=True, text=True, input=stdin)
     print(f"$ aito {' '.join(args)}  ->  exit {res.returncode} in {time.monotonic() - t:.1f}s")
     for line in (res.stdout + res.stderr).splitlines():
         print(f"    {line}")
@@ -83,6 +83,27 @@ def licence_path():
         assert "state 'invalid'" in out, ("the server did not READ the licence (a file the container "
                                           "cannot read reports 'free'): " + out)
         print("licence: copied in and read by the container (state invalid, as a bogus one should be)")
+    # An ONLINE key (ak_...) goes to the image as AITO_LICENSE_KEY and its validator decides. The validator is
+    # pointed at a closed local port (AITO_LICENSE_API), so no request leaves the runner for the live one: the
+    # server must report the VALIDATOR's state ('free', validator unreachable), not 'invalid' (which is what an
+    # ak_ key read as an offline file token gives), and the start must fail with that reason.
+    bogus_key = 'ak_test_' + os.urandom(8).hex()
+    os.environ['AITO_LICENSE_API'] = 'http://127.0.0.1:9'
+    try:
+        res = aito('start', '--license-key', '-', check=False, stdin=bogus_key + '\n')
+    finally:
+        os.environ.pop('AITO_LICENSE_API', None)
+    out = res.stdout + res.stderr
+    assert 'Traceback' not in out, "aito start crashed on an online key"
+    assert bogus_key not in out, "aito start printed the licence key"
+    if 'does not report its licence state' in out:
+        print("SKIP online-key check: this engine does not report licence states")
+    else:
+        assert res.returncode == 1, f"an unconfirmed online key was accepted (exit {res.returncode})"
+        assert "state 'invalid'" not in out, "the key was read as an offline token, not validated online: " + out
+        assert "state 'free'" in out and 'validator unreachable' in out, (
+            "the validator's own state is missing: " + out)
+        print("licence key: passed to the online validator (free, validator unreachable, as it should be)")
     res = aito('start', '--no-license')
     st = aito('status')
     assert 'memory     1g' in st.stdout, "--memory was not remembered"

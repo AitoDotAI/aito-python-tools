@@ -117,7 +117,12 @@ holds, give them once; they are stored in the profile and every later ``aito sta
 The licence is kept in an owner-only file next to the credentials and copied into the
 container at ``/run/secrets/aito-license``, owned by the server's user, so no file permissions
 need setting on the host; it is never printed. ``--license-token -`` asks for a token without
-echoing it, and ``--no-license`` drops it (the free caps again). A start whose licence the
+echoing it, and ``--no-license`` drops it (the free caps again).
+
+An ONLINE licence key (``ak_live_...``) is given with ``aito start --license-key -`` instead: it
+goes to the server as ``AITO_LICENSE_KEY`` and the server validates it against Aito's licence
+validator, which needs outbound HTTPS from the machine. An online key given as a licence file or
+token is refused with a pointer to ``--license-key``. A start whose licence the
 server does not accept fails with the server's reason rather than running on the free caps.
 ``--memory`` may take up to 75% of the memory Docker has. Without a licence a table holds up to
 10,000 rows.

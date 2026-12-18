@@ -473,3 +473,107 @@ class TestEachVersionAnswerIsNamed(LicenceAndMemoryCase):
             cli.main(['status'])
         self.assertIn('refused', out.getvalue().lower())
         self.assertNotIn('no answer', out.getvalue().split('licence', 1)[1])
+
+
+# ---- an ONLINE licence key (ak_live_...), validated by the image against console.aito.ai ---------------------
+# The engine reads it only from AITO_LICENSE_KEY (docker/free/validate-license.sh). A value in
+# /run/secrets/aito-license is taken as an OFFLINE token, is authoritative, and an ak_ key there is 'invalid'
+# (aito-core LicenseHolder.LicenseSources). So --license-key goes in through the env file, like the API keys.
+
+ONLINE_KEY = 'ak_live_0123456789abcdef0123456789abcdef'
+
+
+class TestAnOnlineLicenceKey(LicenceAndMemoryCase):
+    def create_call(self, cfg):
+        calls, docker = _docker_recorder()
+        with mock.patch.object(server, '_docker', docker):
+            TestTheLicenceIsCopiedInNotMounted.REAL_RUN(cfg, {'api_key': 'rw', 'read_only_api_key': 'ro'})
+        return calls
+
+    def test_the_key_goes_in_as_aito_license_key_never_in_argv_and_nothing_is_copied(self):
+        calls = self.create_call(server.ServerConfig(license_key=ONLINE_KEY))
+        self.assertEqual([c['args'][0] for c in calls], ['create', 'start'])
+        self.assertIn(f'AITO_LICENSE_KEY={ONLINE_KEY}\n', calls[0]['env'])
+        self.assertNotIn(ONLINE_KEY, ' '.join(a for c in calls for a in c['args']))
+
+    def test_the_validator_url_is_passed_through_when_set(self):
+        with mock.patch.dict(os.environ, {'AITO_LICENSE_API': 'http://127.0.0.1:9'}):
+            calls = self.create_call(server.ServerConfig(license_key=ONLINE_KEY))
+        self.assertIn('AITO_LICENSE_API=http://127.0.0.1:9\n', calls[0]['env'])
+        calls = self.create_call(server.ServerConfig(license_key=ONLINE_KEY))
+        self.assertNotIn('AITO_LICENSE_API', calls[0]['env'])
+
+    def test_it_is_remembered_and_a_changed_key_recreates_the_container(self):
+        self.start(license_key=ONLINE_KEY)
+        self.assertEqual(profiles.load_profile('local')['license_key'], ONLINE_KEY)
+        self.assertEqual(self.start()['state'], 'already running')
+        self.assertEqual(self.start(license_key=ONLINE_KEY + 'x')['state'], 'started')
+        self.assertEqual(self.last_run()[5].license_key, ONLINE_KEY + 'x')
+
+    def test_upgrade_and_rotate_keep_it(self):
+        self.start(license_key=ONLINE_KEY)
+        with mock.patch.object(server, '_ensure_image', lambda image, log: None):
+            server.upgrade(server.ServerConfig.from_profile('local'), image='ghcr.io/aitohq/aito:v9@sha256:9')
+        self.assertEqual(self.last_run()[5].license_key, ONLINE_KEY)
+        server.rotate_keys(server.ServerConfig.from_profile('local'))
+        self.assertEqual(self.last_run()[5].license_key, ONLINE_KEY)
+
+    def test_no_license_drops_it(self):
+        self.start(license_key=ONLINE_KEY)
+        self.version = {'license': {'state': 'free', 'reason': 'no licence'}}
+        self.start(no_license=True)
+        self.assertIsNone(self.last_run()[5].license_key)
+        self.assertFalse(profiles.load_profile('local').get('license_key'))
+
+    def test_it_is_exclusive_with_a_licence_file_or_token(self):
+        for other in ({'license_token': TOKEN}, {'license_file': '/x'}, {'no_license': True}):
+            with self.assertRaises(server.LocalServerError, msg=other):
+                server.ServerConfig.for_start('local', license_key=ONLINE_KEY, **other)
+
+    def test_a_key_switches_off_a_stored_licence_file_and_back(self):
+        self.start(license_token=TOKEN)
+        self.start(license_key=ONLINE_KEY)
+        cfg = self.last_run()[5]
+        self.assertEqual((cfg.license_key, cfg.license_file), (ONLINE_KEY, None))
+        self.start(license_token=TOKEN)
+        cfg = self.last_run()[5]
+        self.assertEqual((cfg.license_key, bool(cfg.license_file)), (None, True))
+
+    def test_an_online_key_given_as_a_token_or_file_is_refused_with_the_right_option(self):
+        f = profiles.CREDENTIALS_FILE.parent / 'key.txt'
+        f.write_text(ONLINE_KEY + '\n')
+        for given in ({'license_token': ONLINE_KEY}, {'license_file': str(f)}):
+            with self.assertRaises(server.LocalServerError, msg=given) as ctx:
+                self.start(**given)
+            self.assertIn('--license-key', str(ctx.exception))
+            self.assertNotIn(ONLINE_KEY, str(ctx.exception))
+
+    def test_a_key_the_validator_does_not_confirm_fails_the_start_with_its_reason(self):
+        self.version = {'license': {'state': 'free', 'reason':
+                                    'licence validator unreachable at http://127.0.0.1:9 and no usable cached validation'}}
+        with self.assertRaises(server.LocalServerError) as ctx:
+            self.start(license_key=ONLINE_KEY)
+        self.assertIn('validator unreachable', str(ctx.exception))
+        self.assertNotIn(ONLINE_KEY, str(ctx.exception))
+
+    def test_dash_reads_it_from_stdin_and_a_literal_warns(self):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), mock.patch('sys.stderr', err), mock.patch('sys.stdin', io.StringIO(ONLINE_KEY + '\n')):
+            self.assertEqual(cli.main(['start', '--license-key', '-']), 0)
+        self.assertEqual(profiles.load_profile('local')['license_key'], ONLINE_KEY)
+        self.assertNotIn(ONLINE_KEY, out.getvalue() + err.getvalue())
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), mock.patch('sys.stderr', err):
+            self.assertEqual(cli.main(['start', '--license-key', ONLINE_KEY + 'y']), 0)
+        self.assertIn('--license-key -', err.getvalue())
+        self.assertNotIn(ONLINE_KEY, err.getvalue())
+
+    def test_status_says_an_online_key_is_configured_and_never_prints_it(self):
+        self.start(license_key=ONLINE_KEY)
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.object(server, '_get', lambda url, key=None, timeout=3.0: 200):
+            rc = cli.main(['status'])
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIn('online licence key', out.getvalue())
+        self.assertNotIn(ONLINE_KEY, out.getvalue())
+        self.assertNotIn(ONLINE_KEY[-6:], out.getvalue())

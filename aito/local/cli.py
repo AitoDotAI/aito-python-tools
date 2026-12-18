@@ -55,6 +55,19 @@ def _license_token(a) -> Optional[str]:
     return a.license_token
 
 
+def _secret_from(value: Optional[str], option: str, prompt: str) -> Optional[str]:
+    """a secret option's value; `-` asks without echo on a terminal, else reads the piped stdin"""
+    if value == '-':
+        if sys.stdin.isatty():
+            import getpass
+            return getpass.getpass(prompt).strip()
+        return sys.stdin.readline().strip()
+    if value is not None:
+        print(f"aito start: a value given on the command line is visible to other users in the process list "
+              f"and stays in your shell history; use `{option} -` (it asks for it) instead.", file=sys.stderr)
+    return value
+
+
 def _license_line(found, cfg: server.ServerConfig) -> str:
     kind, lic = found
     if kind == server.NO_ANSWER:
@@ -67,7 +80,8 @@ def _license_line(found, cfg: server.ServerConfig) -> str:
     per_table = (lic.get('limits') or {}).get('rowsPerTable')
     caps = f", {per_table} rows per table" if state not in server.LICENSED_STATES and per_table else ""
     tier = f" ({lic['tier']})" if lic.get('tier') else ""
-    warn = "  <- a licence is configured but NOT in force" if cfg.license_file and state not in server.LICENSED_STATES else ""
+    configured = cfg.license_file or cfg.license_key
+    warn = "  <- a licence is configured but NOT in force" if configured and state not in server.LICENSED_STATES else ""
     return f"{state}{tier}{': ' + reason if reason else ''}{caps}{warn}"
 
 
@@ -75,6 +89,8 @@ def _cmd_start(a) -> int:
     cfg = server.ServerConfig.for_start(a.profile, container=a.container, volume=a.volume, image=a.image,
                                         port=a.port, sql_port=a.sql_port, memory=a.memory,
                                         license_token=_license_token(a), license_file=a.license_file,
+                                        license_key=_secret_from(a.license_key, '--license-key',
+                                                                 'Aito licence key (not echoed): '),
                                         no_license=a.no_license)
     res = server.start(cfg, activate=True if a.activate else None)
     print(f"Aito is {res['state']} on {cfg.url} (ready in {res['seconds']:.1f}s, image "
@@ -107,9 +123,12 @@ def _cmd_status(a) -> int:
     print(f"  memory     {cfg.memory or '2g (image default)'}")
     # the path only: the licence itself is never printed
     print(f"  licence    {_license_line(s['license'], cfg)}")
-    print(f"             {'from ' + cfg.license_file if cfg.license_file else 'none configured (free caps); `aito start --license-file FILE`'}")
+    source = ('online licence key (the server validates it)' if cfg.license_key else
+              'from ' + cfg.license_file if cfg.license_file else
+              'none configured (free caps); `aito start --license-file FILE` or `--license-key -`')
+    print(f"             {source}")
     kind, lic = s['license']
-    if cfg.license_file and kind == 'ok' and lic.get('state') not in server.LICENSED_STATES:
+    if (cfg.license_file or cfg.license_key) and kind == 'ok' and lic.get('state') not in server.LICENSED_STATES:
         ok = False
     return 0 if ok else 1
 
@@ -197,6 +216,9 @@ def build_parser() -> argparse.ArgumentParser:
     lic.add_argument('--license-token', metavar='TOKEN',
                      help='an Aito licence token (`-` reads it from stdin, keeping it out of your shell '
                           'history); remembered, never printed')
+    lic.add_argument('--license-key', metavar='KEY',
+                     help='an ONLINE Aito licence key (ak_live_...), validated by the server against the licence '
+                          'validator (needs outbound HTTPS); `-` reads it from stdin; remembered, never printed')
     lic.add_argument('--no-license', action='store_true', help='drop the remembered licence (free caps)')
     p.set_defaults(func=_cmd_start)
 

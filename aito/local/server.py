@@ -56,7 +56,7 @@ KEY_FILE = '/io/state/.aito-api-keys'
 #: What a profile written by `aito start` holds; `from_profile` refuses one missing any.
 PROFILE_FIELDS = ('instance_url', 'api_key', 'read_only_api_key', 'container', 'volume', 'image', 'port', 'sql_port')
 #: Optional profile fields: absent in profiles written before them, and empty when cleared.
-OPTIONAL_FIELDS = ('memory', 'license_file')
+OPTIONAL_FIELDS = ('memory', 'license_file', 'license_key')
 #: Where `aito start --license-token/--license-file` keeps the licence: one owner-only file
 #: per profile, next to the credentials. The profile stores its path, never the token.
 LICENSE_DIR = profiles.CONFIG_DIR / 'licenses'
@@ -120,6 +120,10 @@ class ServerConfig:
     memory: Optional[str] = None
     #: the stored licence file mounted at LICENSE_MOUNT; None runs without a licence (free caps)
     license_file: Optional[str] = None
+    #: an ONLINE licence key (ak_live_...), passed as AITO_LICENSE_KEY: the image validates it against its
+    #: licence validator (console.aito.ai). Not a file: a value in the secret file is read as an OFFLINE token,
+    #: which is authoritative, and an online key there is 'invalid' (aito-core LicenseHolder.LicenseSources).
+    license_key: Optional[str] = None
 
     @property
     def url(self) -> str:
@@ -142,7 +146,8 @@ class ServerConfig:
         try:
             return cls(profile=name, container=p['container'], volume=p['volume'], image=p['image'],
                        port=int(p['port']), sql_port=int(p['sql_port']),
-                       memory=p.get('memory') or None, license_file=p.get('license_file') or None)
+                       memory=p.get('memory') or None, license_file=p.get('license_file') or None,
+                       license_key=p.get('license_key') or None)
         except ValueError:
             raise LocalServerError(f"profile '{name}' has a non-numeric port; {again} fixes it")
 
@@ -157,8 +162,11 @@ class ServerConfig:
         """
         token, lic_path, no_license = (given.pop('license_token', None), given.pop('license_file', None),
                                        given.pop('no_license', False))
-        if sum(x is not None and x is not False for x in (token, lic_path, no_license or None)) > 1:
-            raise LocalServerError("give one of --license-token, --license-file and --no-license")
+        key = given.pop('license_key', None)
+        if sum(x is not None for x in (token, lic_path, key, no_license or None)) > 1:
+            raise LocalServerError("give one of --license-key, --license-token, --license-file and --no-license")
+        if key is not None and not key.strip():
+            raise LocalServerError("the licence key is empty")
         memory = given.get('memory')
         if memory is not None and not _MEMORY.fullmatch(memory):
             raise LocalServerError(
@@ -191,7 +199,8 @@ class ServerConfig:
                       port=int(pick('port', first_port)),
                       sql_port=int(pick('sql_port', DEFAULT_SQL_PORT)),
                       memory=pick('memory', None) or None,
-                      license_file=stored.get('license_file') or None)
+                      license_file=stored.get('license_file') or None,
+                      license_key=stored.get('license_key') or None)
         except ValueError:
             raise LocalServerError(f"profile '{name}' has a non-numeric port; pass --port / --sql-port")
         for what, port in (('--port', cfg.port), ('--sql-port', cfg.sql_port)):
@@ -202,8 +211,15 @@ class ServerConfig:
         # the licence last: every other option is checked before anything is written
         if token is not None or lic_path is not None:
             cfg.license_file = store_license(name, token=token, file=lic_path)
+            cfg.license_key = None
+        elif key is not None:
+            # one licence at a time: an offline one would be authoritative over the key, so it goes
+            cfg.license_key = key.strip()
+            cfg.license_file = None
+            clear_license(name)
         elif no_license:
             cfg.license_file = None
+            cfg.license_key = None
             clear_license(name)
         return cfg
 
@@ -224,6 +240,12 @@ def store_license(profile: str, token: Optional[str] = None, file: Optional[str]
         except OSError as e:
             raise LocalServerError(f"cannot read the licence file {file}: {e.strerror}")
     token = (token or '').strip()
+    if token.startswith('ak_'):
+        # never echo it: the message names the option, not the value
+        raise LocalServerError(
+            "that is an ONLINE licence key (ak_...), not an offline licence: give it with `aito start "
+            "--license-key -`, which passes it to the server's licence validator. The licence file and "
+            "--license-token take an offline licence (aito1...).")
     if not token:
         raise LocalServerError("the licence is empty" + (f" ({file})" if file is not None else ""))
     LICENSE_DIR.mkdir(parents=True, exist_ok=True)
@@ -456,6 +478,11 @@ def _run_container(cfg: ServerConfig, keys: Dict[str, str]) -> None:
             f.write(f"READ_WRITE_APIKEY={keys['api_key']}\nAPIKEY={keys['read_only_api_key']}\n")
             if cfg.memory:
                 f.write(f"JVM_XMX={cfg.memory}\n")
+            if cfg.license_key:
+                f.write(f"AITO_LICENSE_KEY={cfg.license_key}\n")
+            # the validator's URL, when the user sets it (a proxy, or a test that must not reach the live one)
+            if os.environ.get('AITO_LICENSE_API'):
+                f.write(f"AITO_LICENSE_API={os.environ['AITO_LICENSE_API']}\n")
         token = _license_bytes(cfg.license_file) if cfg.license_file else None
         lic = ['--label', f'{LICENSE_LABEL}={hashlib.sha256(token).hexdigest()[:16]}'] if token else []
         _docker('create', '--name', cfg.container, '--label', MANAGED_LABEL,
@@ -517,6 +544,7 @@ def _running_with(cfg: ServerConfig, keys: Dict[str, str]) -> bool:
             and env.get('APIKEY') == keys['read_only_api_key']
             and host_port('9005/tcp') == cfg.port and host_port('5432/tcp') == cfg.sql_port
             and env.get('JVM_XMX') == cfg.memory
+            and env.get('AITO_LICENSE_KEY') == cfg.license_key
             and (info['Config'].get('Labels') or {}).get(LICENSE_LABEL)
             == (_license_digest(cfg.license_file) if cfg.license_file else None))
 
@@ -612,7 +640,8 @@ def _save(cfg: ServerConfig, keys: Dict[str, str]) -> None:
     profiles.save_profile(cfg.profile, {
         'instance_url': cfg.url, **keys, 'container': cfg.container, 'volume': cfg.volume,
         'image': cfg.image, 'port': str(cfg.port), 'sql_port': str(cfg.sql_port),
-        'memory': cfg.memory or '', 'license_file': cfg.license_file or ''})
+        'memory': cfg.memory or '', 'license_file': cfg.license_file or '',
+        'license_key': cfg.license_key or ''})
 
 
 def _get_json(url: str, key: Optional[str] = None) -> Tuple[int, Optional[Dict]]:
@@ -658,7 +687,7 @@ def check_license(cfg: ServerConfig, key: Optional[str] = None) -> List[str]:
     Without this, a licence the server cannot read or rejects leaves it on the free caps, which a
     customer would only discover at the 10 001st row of a table. Only no answer is retried.
     """
-    if not cfg.license_file:
+    if not cfg.license_file and not cfg.license_key:
         return []
     deadline = time.monotonic() + LICENSE_CHECK_TIMEOUT
     kind, lic = license_state(cfg, key)
@@ -678,8 +707,11 @@ def check_license(cfg: ServerConfig, key: Optional[str] = None) -> List[str]:
     if lic.get('state') not in LICENSED_STATES:
         raise LocalServerError(
             f"Aito is up but its licence is not in force: state {lic.get('state')!r}, reason "
-            f"{lic.get('reason')!r}. Give another with `aito start --license-file FILE` (or check the "
-            f"one stored at {cfg.license_file}), or run on the free caps with `aito start --no-license`.")
+            f"{lic.get('reason')!r}. "
+            + ("The server validates the online licence key itself (it needs outbound HTTPS to its validator); "
+               "give another with `aito start --license-key -`" if cfg.license_key else
+               f"Give another with `aito start --license-file FILE` (or check the one stored at {cfg.license_file})")
+            + ", or run on the free caps with `aito start --no-license`.")
     return []
 
 

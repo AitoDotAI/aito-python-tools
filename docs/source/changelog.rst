@@ -7,7 +7,9 @@ Unreleased
 - ``aito start`` takes a licence and a memory size for a customer install, given once and
   remembered in the profile: ``--license-file FILE`` or ``--license-token -`` (asks for it
   without echo; a literal token warns that it lands in the process list and shell history),
-  ``--no-license`` to drop it, and ``--memory 6g`` (the engine's ``JVM_XMX``; the image default
+  ``--license-key -`` for an ONLINE licence key (``ak_live_...``, passed to the server as
+  ``AITO_LICENSE_KEY`` and validated by it against Aito's licence validator, which needs outbound HTTPS),
+  ``--no-license`` to drop either, and ``--memory 6g`` (the engine's ``JVM_XMX``; the image default
   is 2g; at least 1g, and at most 75% of the memory Docker has). Later starts, ``aito upgrade``
   and ``aito keys --rotate`` reuse them, and a changed one recreates the container. The licence
   is kept in an owner-only file and copied into the container at ``/run/secrets/aito-license``,

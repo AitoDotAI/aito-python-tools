@@ -32,6 +32,8 @@ class FakeDocker:
         # what _run_container sets for a memory size and a licence, so _running_with can compare them
         if getattr(cfg, 'memory', None):
             env.append(f"JVM_XMX={cfg.memory}")
+        if getattr(cfg, 'license_key', None):
+            env.append(f"AITO_LICENSE_KEY={cfg.license_key}")
         if getattr(cfg, 'license_file', None):
             labels[server.LICENSE_LABEL] = server._license_digest(cfg.license_file)
         self.containers[cfg.container] = {
