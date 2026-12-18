@@ -30,7 +30,7 @@ class LicenceAndMemoryCase(LocalServerCase):
         self.version = {'license': {'state': 'licensed', 'reason': 'valid until 2027-01-17', 'tier': 'trial',
                                     'limits': {'rowsPerTable': 0, 'rowsTotal': 0}}}
         self.version_calls = []
-        p = mock.patch.object(server, '_get_json', lambda url, key=None: (self.version_calls.append((url, key)), self.version)[1])
+        p = mock.patch.object(server, '_get_json', lambda url, key=None: (self.version_calls.append((url, key)), (200, self.version))[1])
         p.start()
         self.addCleanup(p.stop)
 
@@ -367,7 +367,7 @@ class TestMemoryWithinWhatDockerHas(LicenceAndMemoryCase):
 
 class TestTheLicenceCheckIsNotFooledByASlowServer(LicenceAndMemoryCase):
     def test_no_answer_is_retried_then_a_clear_failure(self):
-        answers = iter([None, None, self.version])
+        answers = iter([(0, None), (0, None), (200, self.version)])
         with mock.patch.object(server, '_get_json', lambda url, key=None: next(answers)), \
                 mock.patch.object(server.time, 'sleep', lambda s: None):
             res = self.start(license_token=TOKEN)
@@ -375,7 +375,7 @@ class TestTheLicenceCheckIsNotFooledByASlowServer(LicenceAndMemoryCase):
 
     def test_a_server_that_never_answers_is_not_called_licence_unaware(self):
         clock = iter(range(0, 10_000, 5))
-        with mock.patch.object(server, '_get_json', lambda url, key=None: None), \
+        with mock.patch.object(server, '_get_json', lambda url, key=None: (0, None)), \
                 mock.patch.object(server.time, 'sleep', lambda s: None), \
                 mock.patch.object(server.time, 'monotonic', lambda: next(clock)):
             with self.assertRaises(server.LocalServerError) as ctx:
@@ -423,7 +423,7 @@ class TestTheLicenceIsReadWhereTheEngineReportsIt(LicenceAndMemoryCase):
 
     def test_start_and_status_ask_api_v2_version_with_the_stored_key(self):
         res = self.start(license_token=TOKEN)
-        key = res['keys']['api_key']
+        key = res['keys']['read_only_api_key']     # a read needs no write rights
         self.assertTrue(self.version_calls)
         self.assertEqual({(url.rsplit('9005', 1)[1], k) for url, k in self.version_calls},
                          {('/api/v2/_version', key)})
@@ -432,3 +432,41 @@ class TestTheLicenceIsReadWhereTheEngineReportsIt(LicenceAndMemoryCase):
             cli.main(['status'])
         self.assertEqual({(url.rsplit('9005', 1)[1], k) for url, k in self.version_calls},
                          {('/api/v2/_version', key)})
+
+
+class TestEachVersionAnswerIsNamed(LicenceAndMemoryCase):
+    """a refused key, an engine without /api/v2/_version and no answer are three causes, three messages"""
+
+    def answer(self, status, body=None):
+        return mock.patch.object(server, '_get_json', lambda url, key=None: (status, body))
+
+    def test_a_refused_key_says_so_not_no_answer(self):
+        with self.answer(401), mock.patch.object(server.time, 'sleep', lambda s: None):
+            with self.assertRaises(server.LocalServerError) as ctx:
+                self.start(license_token=TOKEN)
+        self.assertIn('refused', str(ctx.exception))
+        self.assertIn('aito keys --rotate', str(ctx.exception))
+        self.assertNotIn('did not answer', str(ctx.exception))
+
+    def test_an_engine_without_api_v2_version_is_a_note_not_a_failure(self):
+        with self.answer(404):
+            res = self.start(license_token=TOKEN)
+        self.assertTrue([n for n in res['notes'] if 'does not report its licence state' in n], res['notes'])
+
+    def test_no_answer_names_the_endpoint_it_asked(self):
+        clock = iter(range(0, 10_000, 5))
+        with self.answer(0), mock.patch.object(server.time, 'sleep', lambda s: None), \
+                mock.patch.object(server.time, 'monotonic', lambda: next(clock)):
+            with self.assertRaises(server.LocalServerError) as ctx:
+                self.start(license_token=TOKEN)
+        self.assertIn('/api/v2/_version', str(ctx.exception))
+        self.assertNotIn('/version within', str(ctx.exception).replace('/api/v2/_version', ''))
+
+    def test_status_tells_a_refused_key_from_a_silent_server(self):
+        self.start()
+        out = io.StringIO()
+        with self.answer(403), redirect_stdout(out), \
+                mock.patch.object(server, '_get', lambda url, key=None, timeout=3.0: 200):
+            cli.main(['status'])
+        self.assertIn('refused', out.getvalue().lower())
+        self.assertNotIn('no answer', out.getvalue().split('licence', 1)[1])

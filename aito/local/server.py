@@ -33,7 +33,7 @@ import stat
 import tarfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from . import profiles
 
@@ -575,7 +575,7 @@ def start(cfg: ServerConfig, activate: Optional[bool] = None, log=say) -> Dict:
         state = 'started'
 
     _save(cfg, keys)
-    notes.extend(check_license(cfg))
+    notes.extend(check_license(cfg, keys['read_only_api_key']))
     active = profiles.active_profile_name()
     if activate or (activate is None and profiles.load_profile(active) is None):
         profiles.set_active_profile(cfg.profile)
@@ -615,44 +615,65 @@ def _save(cfg: ServerConfig, keys: Dict[str, str]) -> None:
         'memory': cfg.memory or '', 'license_file': cfg.license_file or ''})
 
 
-def _get_json(url: str, key: Optional[str] = None) -> Optional[Dict]:
-    """the JSON body of a GET, or None when there is no answer"""
+def _get_json(url: str, key: Optional[str] = None) -> Tuple[int, Optional[Dict]]:
+    """(HTTP status, JSON body) of a GET; status 0 when there is no answer"""
     req = urllib.request.Request(url, headers={'x-api-key': key} if key else {})
     try:
         with urllib.request.urlopen(req, timeout=3.0) as r:
-            return json.loads(r.read().decode('utf-8'))
+            return r.status, json.loads(r.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        return e.code, None
     except (urllib.error.URLError, OSError, ValueError):
-        return None
+        return 0, None
 
 
-def license_state(cfg: ServerConfig, key: Optional[str] = None) -> Optional[Dict]:
-    """the running server's `license` block ({} when the engine reports none; None: no answer)
+#: what license_state found, besides a licence block
+REFUSED, NOT_REPORTED, NO_ANSWER = 'refused', 'not reported', 'no answer'
 
-    From GET /api/v2/_version with a key: the public /version carries no licence block.
+
+def license_state(cfg: ServerConfig, key: Optional[str] = None) -> Tuple[str, Optional[Dict]]:
+    """('ok', the `license` block), or (REFUSED | NOT_REPORTED | NO_ANSWER, None)
+
+    From GET /api/v2/_version with the READ key (a read needs no write rights): the public
+    /version carries no licence block. An engine without that route (404), or one whose body
+    has no `license`, does not report its licence.
     """
-    key = key or (profiles.load_profile(cfg.profile) or {}).get('api_key')
-    body = _get_json(f'{cfg.url}/api/v2/_version', key)
-    return None if body is None else (body.get('license') or {})
+    key = key or (profiles.load_profile(cfg.profile) or {}).get('read_only_api_key')
+    status, body = _get_json(f'{cfg.url}{VERSION_PATH}', key)
+    if status in (401, 403):
+        return REFUSED, None
+    if status == 404 or (status == 200 and not (body or {}).get('license')):
+        return NOT_REPORTED, None
+    if status != 200:
+        return NO_ANSWER, None
+    return 'ok', body['license']
 
 
-def check_license(cfg: ServerConfig) -> List[str]:
+VERSION_PATH = '/api/v2/_version'
+
+
+def check_license(cfg: ServerConfig, key: Optional[str] = None) -> List[str]:
     """raise when a configured licence is not in force; notes for what cannot be checked
 
     Without this, a licence the server cannot read or rejects leaves it on the free caps, which a
-    customer would only discover at the 10 001st row of a table.
+    customer would only discover at the 10 001st row of a table. Only no answer is retried.
     """
     if not cfg.license_file:
         return []
     deadline = time.monotonic() + LICENSE_CHECK_TIMEOUT
-    lic = license_state(cfg)
-    while lic is None and time.monotonic() < deadline:
+    kind, lic = license_state(cfg, key)
+    while kind == NO_ANSWER and time.monotonic() < deadline:
         time.sleep(1.0)
-        lic = license_state(cfg)
-    if lic is None:
+        kind, lic = license_state(cfg, key)
+    if kind == NO_ANSWER:
         raise LocalServerError(
-            f"Aito did not answer {cfg.url}/version within {LICENSE_CHECK_TIMEOUT:.0f}s, so whether its "
-            f"licence is in force is unknown. See `aito logs`, then `aito status`.")
-    if not lic:
+            f"Aito did not answer {cfg.url}{VERSION_PATH} within {LICENSE_CHECK_TIMEOUT:.0f}s, so whether "
+            f"its licence is in force is unknown. See `aito logs`, then `aito status`.")
+    if kind == REFUSED:
+        raise LocalServerError(
+            f"Aito refused the stored read key on {VERSION_PATH}, so whether its licence is in force is "
+            f"unknown. `aito keys --rotate` issues new keys.")
+    if kind == NOT_REPORTED:
         return ["this engine does not report its licence state; `aito upgrade` moves to one that does"]
     if lic.get('state') not in LICENSED_STATES:
         raise LocalServerError(
@@ -761,7 +782,7 @@ def rotate_keys(cfg: ServerConfig) -> Dict:
     _run_container(cfg, keys)
     profiles.save_profile(cfg.profile, keys)
     wait_healthy(cfg.url, keys['api_key'], container=cfg.container)
-    check_license(cfg)
+    check_license(cfg, keys['read_only_api_key'])
     return {'keys': keys, 'was_running': was_running}
 
 
@@ -776,5 +797,5 @@ def upgrade(cfg: ServerConfig, image: str = PINNED_IMAGE, log=say) -> Dict:
     _run_container(cfg, keys)
     profiles.save_profile(cfg.profile, {'image': image})
     wait_healthy(cfg.url, keys['api_key'], container=cfg.container)
-    check_license(cfg)
+    check_license(cfg, keys['read_only_api_key'])
     return {'from': before, 'to': image}

@@ -55,10 +55,13 @@ def _license_token(a) -> Optional[str]:
     return a.license_token
 
 
-def _license_line(lic: Optional[dict], cfg: server.ServerConfig) -> str:
-    if lic is None:
-        return 'not checked: the server is not answering'
-    if not lic:
+def _license_line(found, cfg: server.ServerConfig) -> str:
+    kind, lic = found
+    if kind == server.NO_ANSWER:
+        return f'not checked: no answer from {server.VERSION_PATH}'
+    if kind == server.REFUSED:
+        return f'not checked: the stored read key was REFUSED on {server.VERSION_PATH} (`aito keys --rotate`)'
+    if kind == server.NOT_REPORTED:
         return 'not reported by this engine (`aito upgrade` moves to one that does)'
     state, reason = lic.get('state', '?'), lic.get('reason')
     per_table = (lic.get('limits') or {}).get('rowsPerTable')
@@ -105,7 +108,8 @@ def _cmd_status(a) -> int:
     # the path only: the licence itself is never printed
     print(f"  licence    {_license_line(s['license'], cfg)}")
     print(f"             {'from ' + cfg.license_file if cfg.license_file else 'none configured (free caps); `aito start --license-file FILE`'}")
-    if cfg.license_file and s['license'] and s['license'].get('state') not in server.LICENSED_STATES:
+    kind, lic = s['license']
+    if cfg.license_file and kind == 'ok' and lic.get('state') not in server.LICENSED_STATES:
         ok = False
     return 0 if ok else 1
 
