@@ -34,6 +34,8 @@ class FakeDocker:
             env.append(f"JVM_XMX={cfg.memory}")
         if getattr(cfg, 'license_key', None):
             env.append(f"AITO_LICENSE_KEY={cfg.license_key}")
+        if getattr(cfg, 'license_api', None):
+            env.append(f"AITO_LICENSE_API={cfg.license_api}")
         if getattr(cfg, 'license_file', None):
             labels[server.LICENSE_LABEL] = server._license_digest(cfg.license_file)
         self.containers[cfg.container] = {

@@ -496,11 +496,12 @@ class TestAnOnlineLicenceKey(LicenceAndMemoryCase):
         self.assertIn(f'AITO_LICENSE_KEY={ONLINE_KEY}\n', calls[0]['env'])
         self.assertNotIn(ONLINE_KEY, ' '.join(a for c in calls for a in c['args']))
 
-    def test_the_validator_url_is_passed_through_when_set(self):
-        with mock.patch.dict(os.environ, {'AITO_LICENSE_API': 'http://127.0.0.1:9'}):
-            calls = self.create_call(server.ServerConfig(license_key=ONLINE_KEY))
+    def test_the_validator_url_goes_in_only_when_configured_never_from_the_shell(self):
+        calls = self.create_call(server.ServerConfig(license_key=ONLINE_KEY, license_api='http://127.0.0.1:9'))
         self.assertIn('AITO_LICENSE_API=http://127.0.0.1:9\n', calls[0]['env'])
-        calls = self.create_call(server.ServerConfig(license_key=ONLINE_KEY))
+        # a variable in the user's shell must not reroute the key (CPO review of #114)
+        with mock.patch.dict(os.environ, {'AITO_LICENSE_API': 'https://elsewhere.example'}):
+            calls = self.create_call(server.ServerConfig(license_key=ONLINE_KEY))
         self.assertNotIn('AITO_LICENSE_API', calls[0]['env'])
 
     def test_it_is_remembered_and_a_changed_key_recreates_the_container(self):
@@ -532,7 +533,10 @@ class TestAnOnlineLicenceKey(LicenceAndMemoryCase):
 
     def test_a_key_switches_off_a_stored_licence_file_and_back(self):
         self.start(license_token=TOKEN)
+        stored = Path(profiles.load_profile('local')['license_file'])
         self.start(license_key=ONLINE_KEY)
+        self.assertFalse(stored.exists(), "the licence file stayed on disk after --license-key")
+        self.assertFalse(profiles.load_profile('local').get('license_file'))
         cfg = self.last_run()[5]
         self.assertEqual((cfg.license_key, cfg.license_file), (ONLINE_KEY, None))
         self.start(license_token=TOKEN)
@@ -577,3 +581,52 @@ class TestAnOnlineLicenceKey(LicenceAndMemoryCase):
         self.assertIn('online licence key', out.getvalue())
         self.assertNotIn(ONLINE_KEY, out.getvalue())
         self.assertNotIn(ONLINE_KEY[-6:], out.getvalue())
+
+
+class TestTheValidatorUrlIsExplicit(LicenceAndMemoryCase):
+    """--license-api reroutes where the server sends the licence key: an explicit, remembered, visible setting,
+    https only (or loopback, for a test), never read from the user's shell"""
+
+    def start_logged(self, **given):
+        lines = []
+        try:
+            server.start(server.ServerConfig.for_start('local', **given), log=lines.append)
+        except server.LocalServerError:
+            pass
+        return lines
+
+    def test_a_non_default_validator_is_announced_before_the_start_even_one_that_fails(self):
+        self.version = {'license': {'state': 'free', 'reason': 'licence validator unreachable at http://127.0.0.1:9'}}
+        lines = self.start_logged(license_key=ONLINE_KEY, license_api='http://127.0.0.1:9')
+        self.assertTrue([l for l in lines if 'http://127.0.0.1:9' in l], lines)
+
+    def test_it_is_remembered_compared_and_kept_by_upgrade(self):
+        self.start(license_key=ONLINE_KEY, license_api='https://proxy.example/aito')
+        self.assertEqual(profiles.load_profile('local')['license_api'], 'https://proxy.example/aito')
+        self.assertEqual(self.start()['state'], 'already running')
+        self.assertEqual(self.start(license_api='https://other.example')['state'], 'started')
+        with mock.patch.object(server, '_ensure_image', lambda image, log: None):
+            server.upgrade(server.ServerConfig.from_profile('local'), image='ghcr.io/aitohq/aito:v9@sha256:9')
+        self.assertEqual(self.last_run()[5].license_api, 'https://other.example')
+
+    def test_plain_http_is_refused_except_on_loopback(self):
+        for url in ('http://validator.example', 'ftp://x', 'console.aito.ai'):
+            with self.assertRaises(server.LocalServerError, msg=url):
+                server.ServerConfig.for_start('local', license_key=ONLINE_KEY, license_api=url)
+        for url in ('http://127.0.0.1:9', 'http://localhost:8080', 'https://console.aito.ai'):
+            server.ServerConfig.for_start('local', license_key=ONLINE_KEY, license_api=url)
+
+    def test_the_default_or_no_validator_says_nothing(self):
+        for given in ({}, {'license_api': 'https://console.aito.ai'}):
+            lines = self.start_logged(license_key=ONLINE_KEY, **given)
+            self.assertFalse([l for l in lines if 'validator' in l.lower()], (given, lines))
+
+
+class TestAHandEditedProfileWithBothLicences(LicenceAndMemoryCase):
+    def test_is_an_error_not_a_silent_choice(self):
+        self.start(license_token=TOKEN)
+        profiles.save_profile('local', {'license_key': ONLINE_KEY})
+        with self.assertRaises(server.LocalServerError) as ctx:
+            server.ServerConfig.from_profile('local')
+        self.assertIn('both', str(ctx.exception))
+        self.assertNotIn(ONLINE_KEY, str(ctx.exception))

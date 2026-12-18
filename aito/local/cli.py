@@ -91,7 +91,7 @@ def _cmd_start(a) -> int:
                                         license_token=_license_token(a), license_file=a.license_file,
                                         license_key=_secret_from(a.license_key, '--license-key',
                                                                  'Aito licence key (not echoed): '),
-                                        no_license=a.no_license)
+                                        license_api=a.license_api, no_license=a.no_license)
     res = server.start(cfg, activate=True if a.activate else None)
     print(f"Aito is {res['state']} on {cfg.url} (ready in {res['seconds']:.1f}s, image "
           f"{cfg.image.split('@')[0].rsplit(':', 1)[-1]}, data in volume '{cfg.volume}').")
@@ -127,6 +127,8 @@ def _cmd_status(a) -> int:
               'from ' + cfg.license_file if cfg.license_file else
               'none configured (free caps); `aito start --license-file FILE` or `--license-key -`')
     print(f"             {source}")
+    if cfg.license_api and cfg.license_api.rstrip('/') != server.DEFAULT_LICENSE_API:
+        print(f"             validated at {cfg.license_api} (--license-api), not {server.DEFAULT_LICENSE_API}")
     kind, lic = s['license']
     if (cfg.license_file or cfg.license_key) and kind == 'ok' and lic.get('state') not in server.LICENSED_STATES:
         ok = False
@@ -220,6 +222,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help='an ONLINE Aito licence key (ak_live_...), validated by the server against the licence '
                           'validator (needs outbound HTTPS); `-` reads it from stdin; remembered, never printed')
     lic.add_argument('--no-license', action='store_true', help='drop the remembered licence (free caps)')
+    p.add_argument('--license-api', metavar='URL',
+                   help='where the server validates an online licence key (default https://console.aito.ai): '
+                        'an https URL, e.g. a proxy; plain http only on 127.0.0.1/localhost; remembered')
     p.set_defaults(func=_cmd_start)
 
     with_profile(sub.add_parser('status', help='is the local Aito up, and is the stored key accepted')) \

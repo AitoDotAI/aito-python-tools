@@ -56,7 +56,10 @@ KEY_FILE = '/io/state/.aito-api-keys'
 #: What a profile written by `aito start` holds; `from_profile` refuses one missing any.
 PROFILE_FIELDS = ('instance_url', 'api_key', 'read_only_api_key', 'container', 'volume', 'image', 'port', 'sql_port')
 #: Optional profile fields: absent in profiles written before them, and empty when cleared.
-OPTIONAL_FIELDS = ('memory', 'license_file', 'license_key')
+OPTIONAL_FIELDS = ('memory', 'license_file', 'license_key', 'license_api')
+#: Where the image validates an online licence key unless --license-api says otherwise.
+DEFAULT_LICENSE_API = 'https://console.aito.ai'
+_LOOPBACK_HOSTS = ('127.0.0.1', 'localhost', '::1')
 #: Where `aito start --license-token/--license-file` keeps the licence: one owner-only file
 #: per profile, next to the credentials. The profile stores its path, never the token.
 LICENSE_DIR = profiles.CONFIG_DIR / 'licenses'
@@ -124,6 +127,9 @@ class ServerConfig:
     #: licence validator (console.aito.ai). Not a file: a value in the secret file is read as an OFFLINE token,
     #: which is authoritative, and an online key there is 'invalid' (aito-core LicenseHolder.LicenseSources).
     license_key: Optional[str] = None
+    #: the validator the server sends the key to (AITO_LICENSE_API), when not the default: explicit and remembered,
+    #: never read from the user's shell, since it decides where the customer's key goes
+    license_api: Optional[str] = None
 
     @property
     def url(self) -> str:
@@ -144,10 +150,14 @@ class ServerConfig:
                 f"profile '{name}' is missing {', '.join(missing)} (edited by hand, or written by "
                 f"`aito configure`?). {again} fills them in again.")
         try:
+            if p.get('license_key') and p.get('license_file'):
+                raise LocalServerError(
+                    f"profile '{name}' holds both an online licence key and a licence file (edited by hand?); "
+                    f"give the one to use with `{again} --license-key -` or `{again} --license-file FILE`")
             return cls(profile=name, container=p['container'], volume=p['volume'], image=p['image'],
                        port=int(p['port']), sql_port=int(p['sql_port']),
                        memory=p.get('memory') or None, license_file=p.get('license_file') or None,
-                       license_key=p.get('license_key') or None)
+                       license_key=p.get('license_key') or None, license_api=p.get('license_api') or None)
         except ValueError:
             raise LocalServerError(f"profile '{name}' has a non-numeric port; {again} fixes it")
 
@@ -167,6 +177,9 @@ class ServerConfig:
             raise LocalServerError("give one of --license-key, --license-token, --license-file and --no-license")
         if key is not None and not key.strip():
             raise LocalServerError("the licence key is empty")
+        api = given.pop('license_api', None)
+        if api is not None:
+            _check_license_api(api)
         memory = given.get('memory')
         if memory is not None and not _MEMORY.fullmatch(memory):
             raise LocalServerError(
@@ -200,7 +213,8 @@ class ServerConfig:
                       sql_port=int(pick('sql_port', DEFAULT_SQL_PORT)),
                       memory=pick('memory', None) or None,
                       license_file=stored.get('license_file') or None,
-                      license_key=stored.get('license_key') or None)
+                      license_key=stored.get('license_key') or None,
+                      license_api=(api if api is not None else stored.get('license_api')) or None)
         except ValueError:
             raise LocalServerError(f"profile '{name}' has a non-numeric port; pass --port / --sql-port")
         for what, port in (('--port', cfg.port), ('--sql-port', cfg.sql_port)):
@@ -220,8 +234,22 @@ class ServerConfig:
         elif no_license:
             cfg.license_file = None
             cfg.license_key = None
+            cfg.license_api = None
             clear_license(name)
         return cfg
+
+
+def _check_license_api(url: str) -> None:
+    """https, or plain http on this machine only (a local proxy or a test): the key travels in the request"""
+    from urllib.parse import urlparse
+    u = urlparse(url)
+    if u.scheme == 'https' and u.hostname:
+        return
+    if u.scheme == 'http' and u.hostname in _LOOPBACK_HOSTS:
+        return
+    raise LocalServerError(
+        f"--license-api {url!r}: the licence key is sent there, so it must be an https:// URL "
+        f"(plain http only to this machine: 127.0.0.1 or localhost)")
 
 
 def _license_path(profile: str) -> Path:
@@ -480,9 +508,9 @@ def _run_container(cfg: ServerConfig, keys: Dict[str, str]) -> None:
                 f.write(f"JVM_XMX={cfg.memory}\n")
             if cfg.license_key:
                 f.write(f"AITO_LICENSE_KEY={cfg.license_key}\n")
-            # the validator's URL, when the user sets it (a proxy, or a test that must not reach the live one)
-            if os.environ.get('AITO_LICENSE_API'):
-                f.write(f"AITO_LICENSE_API={os.environ['AITO_LICENSE_API']}\n")
+            # where the key is validated, only when configured (--license-api), never from the user's shell
+            if cfg.license_api:
+                f.write(f"AITO_LICENSE_API={cfg.license_api}\n")
         token = _license_bytes(cfg.license_file) if cfg.license_file else None
         lic = ['--label', f'{LICENSE_LABEL}={hashlib.sha256(token).hexdigest()[:16]}'] if token else []
         _docker('create', '--name', cfg.container, '--label', MANAGED_LABEL,
@@ -545,6 +573,7 @@ def _running_with(cfg: ServerConfig, keys: Dict[str, str]) -> bool:
             and host_port('9005/tcp') == cfg.port and host_port('5432/tcp') == cfg.sql_port
             and env.get('JVM_XMX') == cfg.memory
             and env.get('AITO_LICENSE_KEY') == cfg.license_key
+            and env.get('AITO_LICENSE_API') == cfg.license_api
             and (info['Config'].get('Labels') or {}).get(LICENSE_LABEL)
             == (_license_digest(cfg.license_file) if cfg.license_file else None))
 
@@ -557,6 +586,9 @@ def start(cfg: ServerConfig, activate: Optional[bool] = None, log=say) -> Dict:
     """
     check_docker()
     _check_memory(cfg)
+    if cfg.license_api and cfg.license_api.rstrip('/') != DEFAULT_LICENSE_API:
+        # said before anything runs, failure or not: it decides where the customer's key is sent
+        log(f"note: the licence key is validated at {cfg.license_api} (--license-api), not {DEFAULT_LICENSE_API}")
     stored = profiles.load_profile(cfg.profile) or {}
     notes: List[str] = []
     if stored.get('api_key') and stored.get('read_only_api_key'):
@@ -641,7 +673,7 @@ def _save(cfg: ServerConfig, keys: Dict[str, str]) -> None:
         'instance_url': cfg.url, **keys, 'container': cfg.container, 'volume': cfg.volume,
         'image': cfg.image, 'port': str(cfg.port), 'sql_port': str(cfg.sql_port),
         'memory': cfg.memory or '', 'license_file': cfg.license_file or '',
-        'license_key': cfg.license_key or ''})
+        'license_key': cfg.license_key or '', 'license_api': cfg.license_api or ''})
 
 
 def _get_json(url: str, key: Optional[str] = None) -> Tuple[int, Optional[Dict]]:

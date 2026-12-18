@@ -122,7 +122,11 @@ echoing it, and ``--no-license`` drops it (the free caps again).
 An ONLINE licence key (``ak_live_...``) is given with ``aito start --license-key -`` instead: it
 goes to the server as ``AITO_LICENSE_KEY`` and the server validates it against Aito's licence
 validator, which needs outbound HTTPS from the machine. An online key given as a licence file or
-token is refused with a pointer to ``--license-key``. A start whose licence the
+token is refused with a pointer to ``--license-key``. ``--license-api URL`` points the server at
+another validator (https, e.g. a proxy; plain http only on this machine); it is remembered, and
+``aito start`` and ``aito status`` show it whenever it is not the default. Like the API keys, an
+online key is visible to anyone who can run ``docker inspect`` on the container; unlike them, it
+could license another server, so run it on a host you trust. A start whose licence the
 server does not accept fails with the server's reason rather than running on the free caps.
 ``--memory`` may take up to 75% of the memory Docker has. Without a licence a table holds up to
 10,000 rows.
